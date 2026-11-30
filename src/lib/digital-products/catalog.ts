@@ -25,9 +25,17 @@ import {
 import {
   IDM_CODE_FORMAT,
   KASPERSKY_CODE_FORMAT,
+  OFFICE_CODE_FORMAT,
   WINDOWS_CODE_FORMAT,
   type LicenceCodeFormat,
 } from "@/lib/digital-products/licence-code-format";
+import {
+  getOfficeVariant,
+  OFFICE_EDITION_DETAILS,
+  OFFICE_EDITIONS,
+  OFFICE_VARIANTS,
+  type OfficeVariant,
+} from "@/lib/digital-products/office-catalog";
 import {
   getWindowsVariant,
   WINDOWS_EDITION_DETAILS,
@@ -36,12 +44,12 @@ import {
   type WindowsVariant,
 } from "@/lib/digital-products/windows-catalog";
 
-export const DIGITAL_PRODUCT_FAMILY_IDS = ["kaspersky", "windows", "idm"] as const;
+export const DIGITAL_PRODUCT_FAMILY_IDS = ["kaspersky", "windows", "idm", "office"] as const;
 export type DigitalProductFamilyId = (typeof DIGITAL_PRODUCT_FAMILY_IDS)[number];
 
-export type DigitalProductVariant = KasperskyVariant | WindowsVariant | IdmVariant;
+export type DigitalProductVariant = KasperskyVariant | WindowsVariant | IdmVariant | OfficeVariant;
 
-/** Visual grouping of variants (Kaspersky tiers, Windows editions, IDM plans). */
+/** Visual grouping of variants (Kaspersky tiers, Windows / Office editions, IDM plans). */
 export type VariantGroup = {
   key: string;
   label: string;
@@ -123,12 +131,29 @@ export const DIGITAL_PRODUCT_FAMILIES: Readonly<Record<DigitalProductFamilyId, D
       documentLabel: "certificat de licence A4",
       documentHint: "Une page A4 par numéro de série.",
     }),
+    office: Object.freeze({
+      id: "office" as const,
+      name: "Office Pro Plus 2021",
+      summary: "Microsoft Office Professionnel Plus 2021 · licence perpétuelle · 1 PC",
+      basePath: "/produits-digitaux/office",
+      codeFormat: OFFICE_CODE_FORMAT,
+      variants: OFFICE_VARIANTS,
+      groups: OFFICE_EDITIONS.map((edition) => ({
+        key: edition,
+        label: OFFICE_EDITION_DETAILS[edition].display,
+        accent: "bg-orange-600",
+      })),
+      durationLabel: "Perpétuelle",
+      documentLabel: "document de licence A4",
+      documentHint: "Une page A4 par clé, plus la page d’installation.",
+    }),
   });
 
 export const ALL_DIGITAL_PRODUCT_VARIANTS: readonly DigitalProductVariant[] = Object.freeze([
   ...KASPERSKY_VARIANTS,
   ...WINDOWS_VARIANTS,
   ...IDM_VARIANTS,
+  ...OFFICE_VARIANTS,
 ]);
 
 /** Every SKU accepted by the licence API, the PrestaShop endpoint and the UI. */
@@ -138,7 +163,7 @@ export const DIGITAL_PRODUCT_SKUS = ALL_DIGITAL_PRODUCT_VARIANTS.map((variant) =
 ];
 
 export function getDigitalProductVariant(sku: string | null | undefined): DigitalProductVariant | null {
-  return getKasperskyVariant(sku) ?? getWindowsVariant(sku) ?? getIdmVariant(sku);
+  return getKasperskyVariant(sku) ?? getWindowsVariant(sku) ?? getIdmVariant(sku) ?? getOfficeVariant(sku);
 }
 
 export function isDigitalProductSku(sku: unknown): sku is string {
@@ -164,12 +189,13 @@ export function isFamilySku(family: DigitalProductFamily, sku: unknown): sku is 
   return typeof sku === "string" && family.variants.some((variant) => variant.sku === sku);
 }
 
-/** Group key of a variant (Kaspersky tier / Windows edition / IDM plan). */
+/** Group key of a variant (Kaspersky tier / Windows or Office edition / IDM plan). */
 export function variantGroupKey(variant: DigitalProductVariant): string {
   switch (variant.family) {
     case "kaspersky":
       return variant.tier;
     case "windows":
+    case "office":
       return variant.edition;
     case "idm":
       return variant.plan;

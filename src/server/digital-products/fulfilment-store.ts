@@ -99,6 +99,13 @@ export interface FulfilmentStore {
   markEmailSent(id: string, data: { to: string; subject: string }): Promise<void>;
   markCompleted(id: string): Promise<void>;
   markFailed(id: string, errorCode: string): Promise<void>;
+  /**
+   * Starts the payment hold of an automatic delivery (kept if already started)
+   * and tells how long ago it started, by the database clock.
+   */
+  startPaymentHold(id: string): Promise<{ elapsedMs: number }>;
+  /** The payment was refused: the next "paid" report starts a new hold. */
+  clearPaymentHold(id: string): Promise<void>;
 }
 
 type Row = Record<string, unknown>;
@@ -288,6 +295,24 @@ export const postgresFulfilmentStore: FulfilmentStore = {
       UPDATE "DigitalOrderFulfilment"
       SET "status" = 'FAILED', "lastErrorCode" = ${errorCode.slice(0, 64)}, "updatedAt" = NOW()
       WHERE "id" = ${id} AND "status" = 'PROCESSING'
+    `);
+  },
+
+  // scripts/sql/20261130_digital_order_payment_hold.sql
+  async startPaymentHold(id) {
+    const rows = await prisma.$queryRaw<{ elapsedMs: number | string }[]>(Prisma.sql`
+      UPDATE "DigitalOrderFulfilment"
+      SET "paymentHoldStartedAt" = COALESCE("paymentHoldStartedAt", NOW())
+      WHERE "id" = ${id}
+      RETURNING (EXTRACT(EPOCH FROM (NOW() - "paymentHoldStartedAt")) * 1000)::float8 AS "elapsedMs"
+    `);
+    // Unknown row: report a fresh hold, never an elapsed one.
+    return { elapsedMs: rows[0] ? Math.max(0, Number(rows[0].elapsedMs)) : 0 };
+  },
+
+  async clearPaymentHold(id) {
+    await prisma.$executeRaw(Prisma.sql`
+      UPDATE "DigitalOrderFulfilment" SET "paymentHoldStartedAt" = NULL WHERE "id" = ${id} AND "status" <> 'COMPLETED'
     `);
   },
 };

@@ -99,6 +99,10 @@ const FULL_APP_NAV_ITEMS: NavItem[] = [
       { label: "Codes IDM", href: "/produits-digitaux/idm/codes" },
       { label: "Générer (IDM)", href: "/produits-digitaux/idm/generer" },
       { label: "Historique IDM", href: "/produits-digitaux/idm/licences" },
+      { label: "Office Pro Plus 2021", href: "/produits-digitaux/office" },
+      { label: "Codes Office", href: "/produits-digitaux/office/codes" },
+      { label: "Générer (Office)", href: "/produits-digitaux/office/generer" },
+      { label: "Historique Office", href: "/produits-digitaux/office/licences" },
     ],
   },
   {

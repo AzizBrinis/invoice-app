@@ -40,7 +40,7 @@ const SERIAL_B = "TSTID9Z8Y7X6W5V4U3T2";
 
 describe("IDM catalogue", () => {
   it("registers the annual and lifetime SKUs after the existing ones without changing them", () => {
-    expect(DIGITAL_PRODUCT_SKUS).toEqual([...KASPERSKY_SKUS, WINDOWS_11_PRO_SKU, IDM_ANNUAL_SKU, IDM_LIFETIME_SKU]);
+    expect(DIGITAL_PRODUCT_SKUS.slice(0, KASPERSKY_SKUS.length + 3)).toEqual([...KASPERSKY_SKUS, WINDOWS_11_PRO_SKU, IDM_ANNUAL_SKU, IDM_LIFETIME_SKU]);
     expect(getDigitalProductVariant(IDM_ANNUAL_SKU)).toMatchObject({
       family: "idm",
       plan: "annual",

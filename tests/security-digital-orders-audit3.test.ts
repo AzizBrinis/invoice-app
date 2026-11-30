@@ -101,9 +101,15 @@ describe("configuration fails closed", () => {
 
   it("keeps the delivery limits when a value is unreadable", () => {
     const defaults = loadDeliveryPolicy({});
-    expect(defaults).toEqual({ maxAutoCodesPerOrder: 100, maxCodesPerHour: 200, allowFreeOrders: false, reviewMaxAgeMinutes: 120 });
+    expect(defaults).toEqual({
+      maxAutoCodesPerOrder: 100, maxCodesPerHour: 200, allowFreeOrders: false, reviewMaxAgeMinutes: 120,
+      paymentHoldSeconds: 60, maxFraudScore: 0, otherPaymentMethods: "review",
+    });
     for (const bad of ["-1", "abc", "1e9", "99999999", " "]) {
-      expect(loadDeliveryPolicy({ DIGITAL_ORDER_MAX_AUTO_CODES: bad, DIGITAL_ORDER_MAX_CODES_PER_HOUR: bad, DIGITAL_ORDER_REVIEW_MAX_AGE_MINUTES: bad, DIGITAL_ORDER_ALLOW_FREE: bad })).toEqual(defaults);
+      expect(loadDeliveryPolicy({
+        DIGITAL_ORDER_MAX_AUTO_CODES: bad, DIGITAL_ORDER_MAX_CODES_PER_HOUR: bad, DIGITAL_ORDER_REVIEW_MAX_AGE_MINUTES: bad, DIGITAL_ORDER_ALLOW_FREE: bad,
+        DIGITAL_ORDER_PAYMENT_HOLD_SECONDS: bad, DIGITAL_ORDER_MAX_FRAUD_SCORE: bad, DIGITAL_ORDER_OTHER_PAYMENT_METHODS: bad,
+      })).toEqual(defaults);
     }
     expect(loadDeliveryPolicy({ DIGITAL_ORDER_MAX_CODES_PER_HOUR: "0", DIGITAL_ORDER_ALLOW_FREE: "true" })).toMatchObject({ maxCodesPerHour: 0, allowFreeOrders: true });
   });

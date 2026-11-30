@@ -173,7 +173,7 @@ export function ImportCodesForm({
             {singleValid
               ? `Code complet : ${format.length} caractères valides.`
               : singleRejected
-                ? "Clé générique publique Microsoft : elle n’active pas Windows et ne peut pas être vendue."
+                ? `Clé générique publique Microsoft : elle n’active pas ${format.id === "office" ? "Office" : "Windows"} et ne peut pas être vendue.`
                 : `${format.length} caractères A–Z / 0–9 (${singleNormalized.length}/${format.length}). Les tirets sont ajoutés automatiquement.`}
           </p>
         </div>

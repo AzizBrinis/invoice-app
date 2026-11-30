@@ -26,6 +26,7 @@ import { OrderEmailError } from "@/server/digital-products/order-email";
 import { InsufficientLicenceStockError, type LicenceOrderRecord } from "@/server/digital-products/store";
 import { hashLicenceRequest, parseLicenceRequest } from "@/server/digital-products/licences";
 import { computeSignature, sha256Hex } from "@/server/integrations/prestashop/signature";
+import { LicenceCodeIntegrityError } from "@/server/digital-products/pre-send-check";
 import { buildPayload } from "./fixtures/prestashop-order";
 
 const PATH = "/api/integrations/prestashop/digital-orders";
@@ -145,6 +146,12 @@ class MemoryStore implements FulfilmentStore {
   async markFailed(_id: string, code: string) {
     if (this.record!.status === "PROCESSING") Object.assign(this.record!, { status: "FAILED", lastErrorCode: code });
   }
+  holdStartedAt: number | null = null;
+  async startPaymentHold() {
+    this.holdStartedAt ??= Date.now();
+    return { elapsedMs: Date.now() - this.holdStartedAt };
+  }
+  async clearPaymentHold() { this.holdStartedAt = null; }
 }
 
 function makeDeps() {
@@ -152,9 +159,12 @@ function makeDeps() {
   const licences = new Map<string, LicenceOrderRecord>();
   const requestLicence = vi.fn<DigitalOrderDeps["requestLicence"]>(async (params) => {
     const existing = licences.get(params.idempotencyKey);
+    // Same line asked again for other customer details: like the store, the key is "reused" (see adoptLicence).
+    if (existing && existing.customerEmail !== (params.request.customerEmail ?? null)) return { kind: "idempotency_key_reused", order: existing };
     if (existing) return { kind: "existing", order: existing };
     const order = licenceOrder(`dlord-${licences.size + 1}abcdef`, {
       productSku: params.request.sku, quantity: params.request.quantity, externalLineId: params.external?.lineId ?? null,
+      customerEmail: params.request.customerEmail ?? null,
     });
     licences.set(params.idempotencyKey, order);
     return { kind: "created", order };
@@ -186,16 +196,23 @@ function makeDeps() {
       order: { ...[...licences.values()].find((order) => order.id === orderId)!, status: "GENERATED" as const },
       pdf: LICENCE_PDF,
       filename: `licence-${orderId}.pdf`,
+      seal: `seal-${orderId}`,
     })),
+    getCodeSeal: async (_tenant, orderId) => `seal-${orderId}`,
     getCodeHints: async () => [{ codeHint: "7890" }],
     getLicenceOrder: async (_tenant, id) => [...licences.values()].find((order) => order.id === id) ?? null,
     findInvoiceForOrder: async () => "inv-existing",
     sendEmail,
-    adoptLicence: vi.fn(async () => true),
+    adoptLicence: vi.fn(async ({ orderId, customerEmail }) => {
+      const adopted = [...licences.values()].find((order) => order.id === orderId);
+      if (adopted) adopted.customerEmail = customerEmail;
+      return true;
+    }),
     notifyShop: vi.fn(async () => ({ ok: true as const, state: "delivered" as const })),
     checkShop: vi.fn(async () => ({ ok: true as const, payable: true as const })),
     validateInvoice: vi.fn(async () => ({ kind: "ok" as const, mapped: {} as never })),
-    policy: () => loadDeliveryPolicy({}),
+    // Payment hold and payment-method rules: "payment verification" below.
+    policy: () => loadDeliveryPolicy({ DIGITAL_ORDER_PAYMENT_HOLD_SECONDS: "0", DIGITAL_ORDER_OTHER_PAYMENT_METHODS: "deliver" }),
     countReleasedCodes: vi.fn(async () => 0),
     markDelivered,
     log: (_level, event, fields) => logs.push(JSON.stringify({ event, ...fields })),
@@ -302,6 +319,34 @@ describe("digital-order fulfilment API", () => {
     });
     expect(sendEmail).toHaveBeenCalledTimes(1);
     expect(sendEmail.mock.calls[0][0].attachments).toHaveLength(4);
+    expect(markDelivered).toHaveBeenCalled();
+  });
+
+  it("delivers an Office Pro Plus 2021 line alongside a Kaspersky line in one order", async () => {
+    const { deps, requestLicence, sendEmail, markDelivered } = makeDeps();
+    const response = await handleDigitalOrderRequest(
+      signed(body({
+        licences: [
+          { lineId: 9876, sku: "kaspersky-plus-3p-1y", quantity: 1 },
+          { lineId: 9882, sku: "office-pro-plus-2021", quantity: 1 },
+        ],
+      })),
+      deps,
+    );
+    expect(response.status).toBe(201);
+    const json = await response.json();
+    expect(json.licences[1]).toMatchObject({
+      sku: "office-pro-plus-2021",
+      product: "Office Pro Plus 2021 | Licence perpétuelle | 1 PC",
+      status: "DELIVERED",
+      codes: ["•••••-•••••-•••••-•••••-•7890"],
+    });
+    expect(requestLicence.mock.calls[1][0]).toMatchObject({
+      idempotencyKey: "api:ps-1-4521-9882",
+      request: { sku: "office-pro-plus-2021", quantity: 1 },
+    });
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(sendEmail.mock.calls[0][0].attachments).toHaveLength(3);
     expect(markDelivered).toHaveBeenCalled();
   });
 
@@ -686,7 +731,7 @@ describe("digital-order manual review (mode: review, sent from invoice-app)", ()
     const base = buildPayload();
     const corrected = body({ mode: "review", invoice: { ...base, customer: { ...base.customer, email: "new@example.com" } } });
     expect((await handleDigitalOrderRequest(signed(corrected), deps)).status).toBe(200);
-    expect(deps.adoptLicence).toHaveBeenCalledTimes(1);
+    expect(deps.adoptLicence).toHaveBeenCalledTimes(2); // both lines keep their codes
     expect((store.review?.payload as { invoice: { customer: { email: string } } }).invoice.customer.email).toBe("new@example.com");
   });
 
@@ -857,7 +902,8 @@ describe("security audit 3: payment, approval and fraud controls", () => {
     const { deps, requestLicence } = makeDeps();
     const same = licenceOrder("dlord-9abcdef", { status: "GENERATED", customerEmail: "client.test@example.com", externalLineId: "9876" });
     requestLicence.mockImplementationOnce(async () => ({ kind: "external_line_conflict", order: same }));
-    deps.renderLicencePdf = vi.fn(async () => ({ order: same, pdf: LICENCE_PDF, filename: "l.pdf" }));
+    const render = deps.renderLicencePdf!;
+    deps.renderLicencePdf = vi.fn(async (params) => (params.orderId === same.id ? { order: same, pdf: LICENCE_PDF, filename: "l.pdf", seal: `seal-${same.id}` } : render(params)));
     expect((await handleDigitalOrderRequest(signed(body()), deps)).status).toBe(201);
   });
 
@@ -872,8 +918,23 @@ describe("security audit 3: payment, approval and fraud controls", () => {
 
   it("holds free and oversized orders for a person; a review still works", async () => {
     const zero = "0.000000";
-    const free = withInvoice((base) => ({ totals: { ...base.totals, totalTaxIncl: zero, totalTaxExcl: zero, totalPaid: null } }));
+    // A consistent free order: a 100 % voucher, free shipping.
+    const voucher = { amountTaxExcl: "208.403361", amountTaxIncl: "248.000000" };
+    const free = withInvoice((base) => ({
+      shipping: { ...base.shipping, amountTaxExcl: zero, amountTaxIncl: zero },
+      discounts: [{ name: "GRATUIT", ...voucher, freeShipping: true }],
+      totals: {
+        ...base.totals, discountsTaxExcl: voucher.amountTaxExcl, discountsTaxIncl: voucher.amountTaxIncl,
+        shippingTaxExcl: zero, shippingTaxIncl: zero, totalTaxIncl: zero, totalTaxExcl: zero, totalPaid: null,
+      },
+    }));
+    // The invoice of a free order is free too (the pre-send check compares the totals).
+    const freeInvoice = (deps: Partial<DigitalOrderDeps>) => {
+      const invoice = deps.invoice!;
+      deps.invoice = { ...invoice, getInvoice: async (tenant: string, id: string) => ({ ...(await invoice.getInvoice(tenant, id))!, totalTTCCents: 0, amountPaidCents: 0 }) };
+    };
     const { deps, requestLicence, sendEmail } = makeDeps();
+    freeInvoice(deps);
     const response = await handleDigitalOrderRequest(signed(free), deps);
     expect(response.status).toBe(409);
     expect((await response.json()).error).toMatchObject({ code: "MANUAL_REVIEW_REQUIRED", retryable: false });
@@ -884,6 +945,7 @@ describe("security audit 3: payment, approval and fraud controls", () => {
 
     const allowed = makeDeps();
     allowed.deps.policy = () => loadDeliveryPolicy({ DIGITAL_ORDER_ALLOW_FREE: "true" });
+    freeInvoice(allowed.deps);
     expect((await handleDigitalOrderRequest(signed(free), allowed.deps)).status).toBe(201);
 
     const big = makeDeps();
@@ -929,5 +991,203 @@ describe("security audit 3: payment, approval and fraud controls", () => {
     expect((await handleDigitalOrderRequest(request, deps)).status).toBe(401);
     expect(logs.join()).toContain("203.0.113.20");
     expect(logs.join()).not.toContain("example.com");
+  });
+});
+
+describe("payment verification of automatic deliveries", () => {
+  const callbackUrl = "https://shop.example.com/index.php?fc=module&module=tsinvoiceapp&controller=fulfilmentnotify";
+  const withPayment = (paymentModule: string | undefined, paymentMethod: string, extra: Record<string, unknown> = {}) =>
+    body({
+      invoice: { ...buildPayload(), order: { ...buildPayload().order, paymentMethod } },
+      ...(paymentModule ? { paymentModule } : {}),
+      ...extra,
+    });
+  const wire = (extra: Record<string, unknown> = { callbackUrl, paymentCheck: true }) =>
+    withPayment("ps_wirepayment", "Virement bancaire", extra);
+  const ctp = (extra: Record<string, unknown> = { callbackUrl, paymentCheck: true }) => withPayment("clictopay", "ClicToPay", extra);
+
+  function setup() {
+    const made = makeDeps();
+    const scheduled: { delayMs: number; task: () => Promise<void> }[] = [];
+    made.deps.policy = () => loadDeliveryPolicy({ NODE_ENV: "production" });
+    made.deps.schedule = (delayMs, task) => { scheduled.push({ delayMs, task }); };
+    const elapse = (ms: number) => { made.store.holdStartedAt! -= ms; };
+    return { ...made, scheduled, elapse };
+  }
+
+  beforeEach(() => {
+    processInvoice.mockReset();
+    processInvoice.mockResolvedValue({
+      kind: "ok", invoiceId: "inv-42", outcome: "created", payment: { recorded: true },
+      expectedOrderTotalMinor: 245_000, shopTimbreMinor: null,
+    });
+  });
+
+  it("waits 60 s for a bank transfer, checks the shop again, then delivers and tells the shop", async () => {
+    const { deps, store, sendEmail, scheduled, elapse } = setup();
+    const first = await handleDigitalOrderRequest(signed(wire()), deps);
+    expect(first.status).toBe(409);
+    expect(Number(first.headers.get("Retry-After"))).toBeGreaterThanOrEqual(59);
+    expect((await first.json()).error).toMatchObject({ code: "PAYMENT_VERIFICATION_PENDING", retryable: true });
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(deps.checkShop).not.toHaveBeenCalled();
+    expect(store.record).toMatchObject({ status: "FAILED", lastErrorCode: "PAYMENT_VERIFICATION_PENDING" });
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0].delayMs).toBeGreaterThan(60_000);
+
+    // The shop retrying during the hold changes nothing.
+    elapse(30_000);
+    expect((await (await handleDigitalOrderRequest(signed(wire()), deps)).json()).error.code).toBe("PAYMENT_VERIFICATION_PENDING");
+    expect(sendEmail).not.toHaveBeenCalled();
+
+    elapse(31_000);
+    await scheduled[0].task();
+    expect(deps.checkShop).toHaveBeenCalledWith(expect.objectContaining({ url: callbackUrl, keyId: KEY_ID, orderId: 4521, fulfilmentId: "dlful-1" }));
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(store.record!.status).toBe("COMPLETED");
+    expect(deps.notifyShop).toHaveBeenCalledWith(expect.objectContaining({ url: callbackUrl, orderId: 4521 }));
+    expect(store.notified).toBe("delivered");
+
+    // The shop's own retry afterwards only replays.
+    expect((await handleDigitalOrderRequest(signed(wire()), deps)).status).toBe(200);
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it("delivers nothing when the status was reverted during the hold, and a new 'paid' starts a new hold", async () => {
+    const { deps, store, sendEmail, elapse } = setup();
+    await handleDigitalOrderRequest(signed(wire()), deps);
+    elapse(61_000);
+    deps.checkShop = vi.fn(async () => ({ ok: true as const, payable: false as const, reason: "ORDER_NOT_PAID" }));
+    const refused = await handleDigitalOrderRequest(signed(wire()), deps);
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).error).toMatchObject({ code: "ORDER_NOT_PAID", retryable: false });
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(store.holdStartedAt).toBeNull();
+
+    deps.checkShop = vi.fn(async () => ({ ok: true as const, payable: true as const }));
+    expect((await (await handleDigitalOrderRequest(signed(wire()), deps)).json()).error.code).toBe("PAYMENT_VERIFICATION_PENDING");
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("retries later when the shop cannot be asked after the hold", async () => {
+    const { deps, sendEmail, elapse } = setup();
+    await handleDigitalOrderRequest(signed(wire()), deps);
+    elapse(61_000);
+    for (const check of [async () => ({ ok: false as const, code: "SHOP_GATEWAY_UNAVAILABLE" }), async () => { throw new Error("boom"); }]) {
+      deps.checkShop = vi.fn(check);
+      const response = await handleDigitalOrderRequest(signed(wire()), deps);
+      expect(response.status).toBe(503);
+      expect((await response.json()).error).toMatchObject({ code: "PAYMENT_CHECK_UNAVAILABLE", retryable: true });
+    }
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("bank transfer from an older module: delivered on the shop's retry after the hold, without order.check", async () => {
+    const { deps, sendEmail, scheduled, elapse } = setup();
+    const legacy = withPayment(undefined, "Virement bancaire", {});
+    expect((await handleDigitalOrderRequest(signed(legacy), deps)).status).toBe(409);
+    expect(scheduled).toHaveLength(0); // nothing to ask the shop: its retry decides
+    elapse(61_000);
+    expect((await handleDigitalOrderRequest(signed(legacy), deps)).status).toBe(201);
+    expect(deps.checkShop).not.toHaveBeenCalled();
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it("ClicToPay: delivered only when the gateway confirms the capture with a low fraud score", async () => {
+    const cases: [Awaited<ReturnType<DigitalOrderDeps["checkShop"]>>, number, string | null][] = [
+      [{ ok: true, payable: true, gateway: { provider: "clictopay", paid: true, orderStatus: 2, fraudScore: null } }, 201, null],
+      [{ ok: true, payable: true, gateway: { provider: "clictopay", paid: true, orderStatus: 2, fraudScore: 0 } }, 201, null],
+      [{ ok: true, payable: true, gateway: { provider: "clictopay", paid: true, orderStatus: 2, fraudScore: 75 } }, 409, "MANUAL_REVIEW_REQUIRED"],
+      [{ ok: true, payable: true, gateway: { provider: "clictopay", paid: false, orderStatus: 1, fraudScore: null } }, 409, "MANUAL_REVIEW_REQUIRED"],
+      [{ ok: true, payable: true }, 409, "MANUAL_REVIEW_REQUIRED"],
+      [{ ok: true, payable: false, reason: "GATEWAY_NOT_PAID" }, 409, "ORDER_NOT_PAID"],
+    ];
+    for (const [check, status, code] of cases) {
+      const { deps, sendEmail, elapse } = setup();
+      await handleDigitalOrderRequest(signed(ctp()), deps);
+      elapse(61_000);
+      deps.checkShop = vi.fn(async () => check);
+      const response = await handleDigitalOrderRequest(signed(ctp()), deps);
+      expect(response.status, JSON.stringify(check)).toBe(status);
+      if (code) expect((await response.json()).error.code).toBe(code);
+      expect(sendEmail).toHaveBeenCalledTimes(status === 201 ? 1 : 0);
+    }
+  });
+
+  it("ClicToPay with a module that cannot ask the gateway waits for a person at once", async () => {
+    const { deps, sendEmail, scheduled } = setup();
+    const response = await handleDigitalOrderRequest(signed(ctp({})), deps);
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toMatchObject({ code: "MANUAL_REVIEW_REQUIRED", retryable: false });
+    expect(scheduled).toHaveLength(0);
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("other payment methods wait for a person unless configured", async () => {
+    const { deps, sendEmail } = setup();
+    const cod = withPayment("ps_cashondelivery", "Paiement à la livraison", { callbackUrl, paymentCheck: true });
+    const response = await handleDigitalOrderRequest(signed(cod), deps);
+    expect((await response.json()).error).toMatchObject({ code: "MANUAL_REVIEW_REQUIRED", retryable: false });
+    expect(sendEmail).not.toHaveBeenCalled();
+
+    const other = setup();
+    other.deps.policy = () => loadDeliveryPolicy({ NODE_ENV: "production", DIGITAL_ORDER_OTHER_PAYMENT_METHODS: "deliver" });
+    expect((await (await handleDigitalOrderRequest(signed(cod), other.deps)).json()).error.code).toBe("PAYMENT_VERIFICATION_PENDING");
+  });
+
+  it("never holds the review flow or a replay", async () => {
+    const { deps, store, sendEmail } = setup();
+    const review = await handleDigitalOrderRequest(signed(wire({ mode: "review", callbackUrl, paymentCheck: true })), deps);
+    expect(review.status).toBe(200);
+    expect(store.holdStartedAt).toBeNull();
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+});
+
+describe("final check before the customer e-mail", () => {
+  beforeEach(() => {
+    processInvoice.mockReset();
+    processInvoice.mockResolvedValue({
+      kind: "ok", invoiceId: "inv-42", outcome: "created", payment: { recorded: true },
+      expectedOrderTotalMinor: 245_000, shopTimbreMinor: null,
+    });
+  });
+
+  it("sends nothing when a licence document does not carry the stored codes (seal)", async () => {
+    const { deps, sendEmail, logs, store } = makeDeps();
+    deps.getCodeSeal = async (_tenant, orderId) => (orderId.startsWith("dlord-2") ? "f".repeat(64) : `seal-${orderId}`);
+    const response = await handleDigitalOrderRequest(signed(body()), deps);
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toMatchObject({ code: "PRE_SEND_CHECK_FAILED", retryable: false, details: { checks: ["LICENCE_SEAL"] } });
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(store.record).toMatchObject({ status: "FAILED", lastErrorCode: "PRE_SEND_CHECK_FAILED", emailSentAt: null });
+    expect(logs.join()).toContain("pre_send_check_failed");
+  });
+
+  it("sends nothing when the invoice is not this order's", async () => {
+    const { deps, sendEmail } = makeDeps();
+    const invoice = deps.invoice!;
+    deps.invoice = { ...invoice, getInvoice: async (tenant: string, id: string) => ({ ...(await invoice.getInvoice(tenant, id))!, reference: "OTHERREF", totalTTCCents: 99_000 }) };
+    const response = await handleDigitalOrderRequest(signed(body()), deps);
+    expect((await response.json()).error.details.checks).toEqual(expect.arrayContaining(["INVOICE_REFERENCE", "INVOICE_TOTAL"]));
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("stops at render when a decrypted code is not the imported one", async () => {
+    const { deps, sendEmail } = makeDeps();
+    deps.renderLicencePdf = vi.fn(async () => { throw new LicenceCodeIntegrityError("CODE_FINGERPRINT"); });
+    const response = await handleDigitalOrderRequest(signed(body()), deps);
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toMatchObject({ code: "LICENCE_CODE_CHECK_FAILED", retryable: false, details: { check: "CODE_FINGERPRINT" } });
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("applies to « Envoyer » too", async () => {
+    const { deps, sendEmail } = makeDeps();
+    await handleDigitalOrderRequest(signed(body({ mode: "review" })), deps);
+    deps.getCodeSeal = async () => "0".repeat(64);
+    const result = await sendReviewedDigitalOrder({ tenantId: TENANT, fulfilmentId: "dlful-1", userId: "u" }, deps);
+    expect(result).toMatchObject({ ok: false, code: "PRE_SEND_CHECK_FAILED" });
+    expect(sendEmail).not.toHaveBeenCalled();
   });
 });

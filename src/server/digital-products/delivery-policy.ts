@@ -15,9 +15,22 @@ export type DeliveryPolicy = {
   allowFreeOrders: boolean;
   /** How long the payment proof of a reviewed order stays valid when the shop cannot be asked again. */
   reviewMaxAgeMinutes: number;
+  /**
+   * Seconds an automatic delivery waits after the shop reports the order paid,
+   * before the payment is checked again and the codes are e-mailed: a status
+   * set by mistake (bank transfer marked paid, ClicToPay order not captured)
+   * can still be reverted. At least 60 in production.
+   */
+  paymentHoldSeconds: number;
+  /** Highest ClicToPay fraud score (when the gateway reports one) delivered without a review. */
+  maxFraudScore: number;
+  /** Payment methods other than bank transfer and ClicToPay: "review" (default) or "deliver". */
+  otherPaymentMethods: "review" | "deliver";
 };
 
 type Env = Record<string, string | undefined>;
+
+const MIN_PRODUCTION_HOLD_SECONDS = 60;
 
 /** An unreadable value falls back to the default: a typo must never remove a limit. */
 function readInt(env: Env, name: string, fallback: number, min: number, max: number) {
@@ -33,6 +46,12 @@ export function loadDeliveryPolicy(env: Env = process.env): DeliveryPolicy {
     maxCodesPerHour: readInt(env, "DIGITAL_ORDER_MAX_CODES_PER_HOUR", 200, 0, 100_000),
     allowFreeOrders: ["1", "true", "yes", "on"].includes(env.DIGITAL_ORDER_ALLOW_FREE?.trim().toLowerCase() ?? ""),
     reviewMaxAgeMinutes: readInt(env, "DIGITAL_ORDER_REVIEW_MAX_AGE_MINUTES", 120, 5, 10_080),
+    paymentHoldSeconds: Math.max(
+      env.NODE_ENV === "production" ? MIN_PRODUCTION_HOLD_SECONDS : 0,
+      readInt(env, "DIGITAL_ORDER_PAYMENT_HOLD_SECONDS", MIN_PRODUCTION_HOLD_SECONDS, 0, 900),
+    ),
+    maxFraudScore: readInt(env, "DIGITAL_ORDER_MAX_FRAUD_SCORE", 0, 0, 1000),
+    otherPaymentMethods: env.DIGITAL_ORDER_OTHER_PAYMENT_METHODS?.trim().toLowerCase() === "deliver" ? "deliver" : "review",
   };
 }
 

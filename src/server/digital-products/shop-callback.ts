@@ -13,7 +13,10 @@ import { computeSignature, sha256Hex } from "@/server/integrations/prestashop/si
  *    becomes "Livré" at once. Only a trigger, it carries no status: the shop
  *    asks invoice-app itself (mode "status") before changing anything.
  *  - "order.check" (module >= 1.7.3): read-only, asked right before codes are
- *    e-mailed. Is the order still paid, not refunded and unchanged?
+ *    e-mailed. Is the order still paid, not refunded and unchanged? Module
+ *    >= 1.7.5 also answers it for automatic deliveries (after the payment
+ *    hold) and, for ClicToPay orders, asks the gateway (getOrderStatusExtended.do)
+ *    first: `gateway` tells what it confirmed.
  *
  * The shop checks the HMAC (same key as its own requests, own label "TSNTF1" so
  * signatures can never be swapped between APIs). The URL comes from the shop's
@@ -76,8 +79,18 @@ export type ShopCallbackResult =
   | { ok: true; state: "delivered" | "mixed" | "unchanged" }
   | { ok: false; code: string };
 
+/** What the payment gateway confirmed during "order.check" (ClicToPay, module >= 1.7.5). */
+export type ShopGatewayCheck = {
+  provider: "clictopay";
+  /** Captured (orderStatus 2) for the order's amount and currency, nothing refunded. */
+  paid: boolean;
+  orderStatus: number | null;
+  /** Fraud score when the gateway reports one; null otherwise. */
+  fraudScore: number | null;
+};
+
 export type ShopOrderCheck =
-  | { ok: true; payable: true }
+  | { ok: true; payable: true; gateway?: ShopGatewayCheck }
   | { ok: true; payable: false; reason: string }
   | { ok: false; code: string };
 
@@ -275,8 +288,28 @@ export async function checkShopOrder(
     // The answer must be about this order and explicit: anything else is not a confirmation.
     if (json.event !== "order.check" || json.orderId !== Number(params.orderId) || typeof json.payable !== "boolean") return null;
     const reason = typeof json.reason === "string" && /^[A-Z_]{3,40}$/.test(json.reason) ? json.reason : "ORDER_NOT_PAID";
-    return { payable: json.payable, reason };
+    return { payable: json.payable, reason, gateway: parseGateway(json.gateway) };
   });
   if (!result.ok) return result;
-  return result.value.payable ? { ok: true, payable: true } : { ok: true, payable: false, reason: result.value.reason };
+  const { payable, reason, gateway } = result.value;
+  if (!payable) return { ok: true, payable: false, reason };
+  return gateway ? { ok: true, payable: true, gateway } : { ok: true, payable: true };
+}
+
+function finiteOrNull(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** Anything malformed is "no confirmation" (undefined), never a paid one. */
+function parseGateway(value: unknown): ShopGatewayCheck | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const gateway = value as Record<string, unknown>;
+  if (gateway.provider !== "clictopay" || typeof gateway.paid !== "boolean") return undefined;
+  const fraudScore = finiteOrNull(gateway.fraudScore);
+  return {
+    provider: "clictopay",
+    paid: gateway.paid,
+    orderStatus: finiteOrNull(gateway.orderStatus),
+    fraudScore: fraudScore !== null && fraudScore >= 0 ? fraudScore : null,
+  };
 }

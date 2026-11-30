@@ -6,7 +6,7 @@ import { revalidateClientList } from "@/server/clients";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 120;
+export const maxDuration = 180;
 
 /**
  * PrestaShop instant delivery: licences + invoice + customer e-mail in one

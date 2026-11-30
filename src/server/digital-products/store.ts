@@ -92,6 +92,8 @@ export type LicenceOrderRecord = {
 export type LicenceOrderCodeCipher = {
   id: string;
   codeHint: string;
+  /** Keyed HMAC of the normalized code, taken at import (pre-send-check.ts). */
+  codeFingerprint: string | null;
   codeCiphertext: string;
   keyVersion: number;
   status: LicenceCodeStatus;
@@ -514,11 +516,20 @@ export async function getOrderCodeCiphertexts(
   orderId: string,
 ): Promise<LicenceOrderCodeCipher[]> {
   return prisma.$queryRaw<LicenceOrderCodeCipher[]>(Prisma.sql`
-    SELECT "id", "codeHint", "codeCiphertext", "keyVersion", "status"
+    SELECT "id", "codeHint", "codeFingerprint", "codeCiphertext", "keyVersion", "status"
     FROM "DigitalLicenceCode"
     WHERE "userId" = ${tenantId} AND "orderId" = ${orderId}
     ORDER BY "reservedAt", "createdAt", "id"
   `);
+}
+
+/** Keyed fingerprints of a licence order's codes (never the codes): the pre-send seal. */
+export async function getOrderCodeFingerprints(tenantId: string, orderId: string): Promise<string[]> {
+  const rows = await prisma.$queryRaw<{ codeFingerprint: string | null }[]>(Prisma.sql`
+    SELECT "codeFingerprint" FROM "DigitalLicenceCode"
+    WHERE "userId" = ${tenantId} AND "orderId" = ${orderId}
+  `);
+  return rows.map((row) => row.codeFingerprint ?? "");
 }
 
 export async function getOrderCodeHints(tenantId: string, orderId: string) {

@@ -1,6 +1,6 @@
 import type { Route } from "next";
 import Link from "next/link";
-import { ArrowRight, Download, KeyRound, MonitorCheck, ShieldCheck } from "lucide-react";
+import { ArrowRight, Download, FileSpreadsheet, KeyRound, MonitorCheck, ShieldCheck } from "lucide-react";
 import { requireAppSectionAccess } from "@/lib/authorization";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,6 +23,10 @@ const FAMILY_ICONS: Record<DigitalProductFamilyId, { icon: typeof ShieldCheck; t
   idm: {
     icon: Download,
     tone: "bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300",
+  },
+  office: {
+    icon: FileSpreadsheet,
+    tone: "bg-orange-50 text-orange-700 dark:bg-orange-500/15 dark:text-orange-300",
   },
 };
 

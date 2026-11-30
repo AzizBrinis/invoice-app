@@ -112,6 +112,7 @@ function makeDeps(overrides: Partial<LicenceApiDeps> = {}) {
   const renderPdf = vi.fn<LicenceApiDeps["renderPdf"]>(async () => ({
     order: order({ status: "GENERATED", generationCount: 1 }),
     pdf: FAKE_PDF,
+    seal: "seal",
     filename: "licence-kaspersky-plus-3p-LIC-20261110-ABCDEF.pdf",
   }));
   const logs: Array<{ event: string; fields: Record<string, unknown> }> = [];

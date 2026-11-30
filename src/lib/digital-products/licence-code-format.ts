@@ -6,13 +6,14 @@
  *   - Kaspersky: 20 characters A–Z / 0–9, displayed as XXXXX-XXXXX-XXXXX-XXXXX
  *   - Windows:   25 characters A–Z / 0–9, displayed as XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
  *   - IDM:       20 characters A–Z / 0–9, displayed as XXXXX-XXXXX-XXXXX-XXXXX
+ *   - Office:    25 characters A–Z / 0–9, displayed as XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
  *
  * Every helper defaults to the Kaspersky format, which keeps the historical
  * single-product call sites unchanged.
  */
 
 export type LicenceCodeFormat = {
-  id: "kaspersky" | "windows" | "idm";
+  id: "kaspersky" | "windows" | "idm" | "office";
   length: number;
   groupSize: number;
   /** "XXXXX-XXXXX-…" */
@@ -64,6 +65,23 @@ export const IDM_CODE_FORMAT: LicenceCodeFormat = Object.freeze({
   groupSize: 5,
   placeholder: placeholderFor(20, 5),
   rejected: Object.freeze([]) as readonly string[],
+});
+
+/**
+ * Public volume (KMS client) key published by Microsoft for Office LTSC
+ * Professional Plus 2021: it never activates a retail installation.
+ */
+export const OFFICE_GENERIC_KEYS = Object.freeze([
+  "FXYTKNJJ8CGB6DW3DYQT6F7TH", // Office LTSC Professional Plus 2021 (KMS client)
+]) as readonly string[];
+
+/** Microsoft Office product keys. Windows' public keys are refused here too. */
+export const OFFICE_CODE_FORMAT: LicenceCodeFormat = Object.freeze({
+  id: "office",
+  length: 25,
+  groupSize: 5,
+  placeholder: placeholderFor(25, 5),
+  rejected: Object.freeze([...OFFICE_GENERIC_KEYS, ...WINDOWS_GENERIC_KEYS]) as readonly string[],
 });
 
 /** Kaspersky length, kept for existing imports. */

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { after } from "next/server";
 import { z } from "zod";
 import { MAX_LICENCE_QUANTITY } from "@/lib/digital-products/kaspersky-catalog";
 import {
@@ -38,6 +40,8 @@ import {
   uniqueFilenames,
 } from "@/server/digital-products/licences";
 import { LicenceEncryptionConfigError } from "@/server/digital-products/licence-crypto";
+import { paymentKindOf } from "@/server/digital-products/payment-method";
+import { LicenceCodeIntegrityError, licenceSealOf, preSendFailures } from "@/server/digital-products/pre-send-check";
 import type { EmailAttachment } from "@/server/messaging";
 import {
   OrderEmailError,
@@ -53,6 +57,7 @@ import {
 import {
   adoptUndeliveredLicenceRequest,
   getLicenceOrder,
+  getOrderCodeFingerprints,
   getOrderCodeHints,
   InsufficientLicenceStockError,
   type LicenceOrderRecord,
@@ -118,6 +123,8 @@ export type DigitalOrderDeps = {
   requestLicence: typeof requestLicenceDocument;
   renderLicencePdf: typeof renderLicenceOrderPdf;
   getCodeHints: (tenantId: string, orderId: string) => Promise<{ codeHint: string }[]>;
+  /** Seal of a licence order's stored codes (fingerprints only), compared with the rendered document's. */
+  getCodeSeal: (tenantId: string, licenceOrderId: string) => Promise<string>;
   getLicenceOrder: (tenantId: string, orderId: string) => Promise<LicenceOrderRecord | null>;
   findInvoiceForOrder: (tenantUserId: string, shopId: string, orderId: string) => Promise<string | null>;
   sendEmail: typeof sendDigitalOrderEmail;
@@ -129,6 +136,11 @@ export type DigitalOrderDeps = {
   countReleasedCodes: typeof countCodesReleasedLastHour;
   markDelivered: typeof markLicenceOrdersDelivered;
   requirePaidOrder: () => boolean;
+  /**
+   * Runs `task` once `delayMs` have passed, after the response was sent (the
+   * end of the payment hold). Best effort: the shop's own retry is the fallback.
+   */
+  schedule: (delayMs: number, task: () => Promise<void>) => void;
   log: (level: "info" | "warn" | "error", event: string, fields: LogFields) => void;
 };
 
@@ -158,6 +170,7 @@ const defaultDeps: DigitalOrderDeps = {
   requestLicence: requestLicenceDocument,
   renderLicencePdf: renderLicenceOrderPdf,
   getCodeHints: getOrderCodeHints,
+  getCodeSeal: async (tenantId, licenceOrderId) => licenceSealOf(licenceOrderId, await getOrderCodeFingerprints(tenantId, licenceOrderId)),
   getLicenceOrder,
   findInvoiceForOrder: (tenant, shop, order) =>
     postgresPrestashopInvoiceStore.findInvoiceForOrder(tenant, shop, order),
@@ -170,6 +183,11 @@ const defaultDeps: DigitalOrderDeps = {
   countReleasedCodes: countCodesReleasedLastHour,
   markDelivered: markLicenceOrdersDelivered,
   requirePaidOrder: () => requirePaidOrderFromEnv(),
+  schedule: (delayMs, task) =>
+    after(async () => {
+      await sleep(delayMs);
+      await task();
+    }),
   log: (level, event, fields) => console[level]("[digital-orders]", { event, ...fields }),
 };
 
@@ -198,8 +216,14 @@ export const digitalOrderPayloadSchema = z.strictObject({
     .max(500)
     .refine((value) => callbackUrlIssue(value) === null, { message: "Adresse de notification refusée" })
     .optional(),
-  /** Module >= 1.7.3: the callback URL also answers "order.check" (is the order still paid and unchanged?). */
+  /**
+   * Module >= 1.7.3: the callback URL also answers "order.check" (is the order
+   * still paid and unchanged?). Module >= 1.7.5 sends it with automatic
+   * deliveries too, and checks ClicToPay payments with the gateway.
+   */
   paymentCheck: z.boolean().optional(),
+  /** Module >= 1.7.5: PrestaShop payment module of the order (`orders.module`, e.g. "ps_wirepayment", "clictopay"). */
+  paymentModule: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
   /** Same order payload as POST /api/integrations/prestashop/invoices. */
   invoice: prestashopOrderPayloadSchema,
   /** Instant-delivery lines of the order (PrestaShop id_order_detail). */
@@ -362,7 +386,7 @@ export async function handleDigitalOrderRequest(
     }
   }
 
-  const outcome = await runDigitalOrder({
+  const runParams = {
     deps,
     payload,
     tenantId,
@@ -372,6 +396,18 @@ export async function handleDigitalOrderRequest(
     actor: `api:${verification.keyId}`,
     automatic: payload.mode !== "review" && payload.mode !== "status",
     log,
+  };
+  const outcome = await runDigitalOrder({
+    ...runParams,
+    // End of the payment hold: check and deliver without waiting for the shop's
+    // next retry (which stays the fallback and then just replays the result).
+    onPaymentHold: (delayMs) => {
+      try {
+        deps.schedule(delayMs + 1000, () => continueAfterPaymentHold(runParams));
+      } catch (error) {
+        log("warn", "payment_hold_schedule_failed", { error: safeErrorName(error) });
+      }
+    },
   });
   if ("fail" in outcome) return respondError(outcome.fail);
   if (outcome.kind === "review") {
@@ -443,6 +479,8 @@ async function runDigitalOrder(params: {
   expectedAttempts?: number;
   /** Set when an administrator sends from the review page. */
   reviewedEmail?: ReviewedEmail;
+  /** Automatic delivery answered "payment hold": called with the time left. */
+  onPaymentHold?: (delayMs: number) => void;
   log: (level: "info" | "warn" | "error", event: string, fields?: LogFields) => void;
 }): Promise<RunOutcome> {
   const { deps, payload, tenantId, log } = params;
@@ -538,6 +576,21 @@ async function runDigitalOrder(params: {
       log("error", "delivery_held", { code: held.code });
       return { fail: held };
     }
+
+    // --- Payment method, hold and re-check (see paymentVerificationFailure) ---
+    let gate: PaymentGate | null;
+    try {
+      gate = await paymentVerificationFailure({ deps, payload, recordId: record.id, keyId: params.keyId, log });
+    } catch (error) {
+      log("error", "unexpected_error", { error: safeErrorName(error) });
+      gate = { fail: { status: 500, code: "INTERNAL_ERROR", message: "Erreur interne.", retryable: true } };
+    }
+    if (gate) {
+      await deps.store.markFailed(record.id, gate.fail.code).catch(() => undefined);
+      if (gate.clearHold) await deps.store.clearPaymentHold(record.id).catch(() => undefined);
+      if (gate.recheckInMs !== undefined) params.onPaymentHold?.(gate.recheckInMs);
+      return { fail: gate.fail };
+    }
   }
 
   try {
@@ -617,6 +670,184 @@ async function deliveryPolicyFailure(
     }
   }
   return null;
+}
+
+export const PAYMENT_HOLD_CODE = "PAYMENT_VERIFICATION_PENDING";
+
+type PaymentGate = {
+  fail: Fail;
+  /** The payment was refused: a later "paid" report starts a new hold. */
+  clearHold?: boolean;
+  /** Still in the hold: check again in this many milliseconds. */
+  recheckInMs?: number;
+};
+
+/**
+ * Payment verification of an automatic delivery, after the shop reported the
+ * order paid:
+ *
+ *  1. payment method: bank transfer and ClicToPay are delivered automatically;
+ *     anything else waits for a person (DIGITAL_ORDER_OTHER_PAYMENT_METHODS);
+ *  2. hold: nothing is sent during the first `paymentHoldSeconds` (60 s) after
+ *     the first request, so that a status set by mistake can be reverted. The
+ *     shop is told to retry (409, retryable, Retry-After) and invoice-app also
+ *     checks again by itself at the end of the hold;
+ *  3. re-check: the shop is asked again ("order.check") whether the order is
+ *     still paid and unchanged. For ClicToPay the shop asks the gateway
+ *     (getOrderStatusExtended.do): captured, right amount, fraud score not
+ *     above `maxFraudScore` when the gateway reports one.
+ *
+ * Shops whose module cannot answer "order.check" for automatic deliveries
+ * (< 1.7.5): ClicToPay orders wait for a person; bank transfers are delivered
+ * on the shop's retry after the hold (the module re-reads the order state
+ * before every retry).
+ */
+async function paymentVerificationFailure(params: {
+  deps: DigitalOrderDeps;
+  payload: DigitalOrderPayload;
+  recordId: string;
+  keyId: string;
+  log: (level: "info" | "warn" | "error", event: string, fields?: LogFields) => void;
+}): Promise<PaymentGate | null> {
+  const { deps, payload, recordId, log } = params;
+  const policy = deps.policy();
+  const order = payload.invoice.order;
+  const kind = paymentKindOf({ paymentModule: payload.paymentModule, paymentMethod: order.paymentMethod });
+  const needsReview = (message: string): PaymentGate => ({
+    fail: { status: 409, code: "MANUAL_REVIEW_REQUIRED", message, retryable: false },
+  });
+  // Free orders have no payment to verify (and are held by the delivery policy unless allowed).
+  if (thousandths(payload.invoice.totals.totalTaxIncl) === 0) return null;
+
+  if (kind === "other" && policy.otherPaymentMethods === "review") {
+    log("warn", "payment_method_review", { paymentModule: payload.paymentModule ?? null });
+    return needsReview(`Mode de paiement « ${order.paymentMethod} » : livraison automatique refusée, à traiter manuellement.`);
+  }
+  const canCheck = Boolean(payload.paymentCheck && payload.callbackUrl);
+  if (kind === "clictopay" && !canCheck) {
+    log("warn", "payment_check_required", { kind, reason: "CHECK_NOT_SUPPORTED" });
+    return needsReview("Paiement ClicToPay non vérifiable auprès de la banque (module PrestaShop à mettre à jour) : à traiter manuellement.");
+  }
+
+  if (policy.paymentHoldSeconds > 0) {
+    const { elapsedMs } = await deps.store.startPaymentHold(recordId);
+    const remainingMs = policy.paymentHoldSeconds * 1000 - elapsedMs;
+    if (remainingMs > 0) {
+      const seconds = Math.max(1, Math.ceil(remainingMs / 1000));
+      log("info", "payment_hold", { kind, remainingSeconds: seconds });
+      return {
+        fail: {
+          status: 409,
+          code: PAYMENT_HOLD_CODE,
+          message: `Vérification du paiement en cours : livraison dans ${seconds} s si la commande est toujours payée.`,
+          retryable: true,
+          headers: { "Retry-After": String(seconds) },
+        },
+        recheckInMs: canCheck ? remainingMs : undefined,
+      };
+    }
+  }
+
+  if (!canCheck) {
+    log("warn", "payment_check_skipped", { kind, reason: "CHECK_NOT_SUPPORTED" });
+    return null;
+  }
+
+  let check: Awaited<ReturnType<DigitalOrderDeps["checkShop"]>>;
+  try {
+    check = await deps.checkShop({
+      url: payload.callbackUrl!,
+      keyId: params.keyId,
+      fulfilmentId: recordId,
+      shopId: payload.invoice.shop.id,
+      orderId: order.id,
+      orderReference: order.reference,
+    });
+  } catch (error) {
+    log("error", "payment_check_error", { error: safeErrorName(error) });
+    check = { ok: false, code: "SHOP_UNREACHABLE" };
+  }
+  if (!check.ok) {
+    log("warn", "payment_check_unavailable", { kind, reason: check.code });
+    return {
+      fail: {
+        status: 503,
+        code: "PAYMENT_CHECK_UNAVAILABLE",
+        message: "Le paiement n’a pas pu être revérifié auprès de la boutique : nouvel essai automatique.",
+        retryable: true,
+        headers: { "Retry-After": "120" },
+      },
+    };
+  }
+  if (!check.payable) {
+    const changed = check.reason === "ORDER_CHANGED";
+    log("error", "payment_refused_by_shop", { kind, reason: check.reason });
+    return {
+      clearHold: true,
+      fail: {
+        status: 409,
+        code: changed ? "ORDER_CHANGED" : "ORDER_NOT_PAID",
+        message: changed
+          ? "La commande a été modifiée dans PrestaShop depuis son envoi : aucune licence n’a été délivrée."
+          : check.reason === "GATEWAY_NOT_PAID"
+            ? "ClicToPay ne confirme pas le paiement de la commande : aucune licence n’a été délivrée."
+            : "PrestaShop indique que la commande n’est plus payée : aucune licence n’a été délivrée.",
+        retryable: false,
+      },
+    };
+  }
+  if (kind === "clictopay") {
+    const gateway = check.gateway;
+    if (!gateway?.paid) {
+      log("error", "payment_gateway_unconfirmed", { orderStatus: gateway?.orderStatus ?? null });
+      return needsReview("Le paiement ClicToPay n’a pas été confirmé par la banque : à traiter manuellement.");
+    }
+    if (gateway.fraudScore !== null && gateway.fraudScore > policy.maxFraudScore) {
+      log("warn", "payment_fraud_score_review", { fraudScore: gateway.fraudScore, max: policy.maxFraudScore });
+      return needsReview(`Score de fraude ClicToPay ${gateway.fraudScore} (maximum ${policy.maxFraudScore}) : à traiter manuellement.`);
+    }
+  }
+  log("info", "payment_confirmed_by_shop", { kind, fraudScore: check.gateway?.fraudScore ?? null });
+  return null;
+}
+
+/**
+ * End of the payment hold (scheduled by the request that started it): the
+ * same automatic delivery again. When it delivers, the shop is told at once
+ * (module >= 1.7.5 records it and sets "Livré"); otherwise the shop's retry
+ * takes over as usual.
+ */
+async function continueAfterPaymentHold(params: Parameters<typeof runDigitalOrder>[0]) {
+  const { deps, payload, log } = params;
+  let outcome: RunOutcome;
+  try {
+    outcome = await runDigitalOrder(params);
+  } catch (error) {
+    log("error", "payment_hold_continuation_error", { error: safeErrorName(error) });
+    return;
+  }
+  if ("fail" in outcome) {
+    log("info", "payment_hold_continued", { result: outcome.fail.code });
+    return;
+  }
+  log("info", "payment_hold_continued", { result: outcome.kind });
+  if (outcome.kind !== "delivered" || !payload.callbackUrl) return;
+  let result: ShopCallbackResult;
+  try {
+    result = await deps.notifyShop({
+      url: payload.callbackUrl,
+      keyId: params.keyId,
+      fulfilmentId: outcome.fulfilmentId,
+      shopId: payload.invoice.shop.id,
+      orderId: payload.invoice.order.id,
+      orderReference: payload.invoice.order.reference,
+    });
+  } catch (error) {
+    result = { ok: false, code: "SHOP_UNREACHABLE" };
+    log("error", "shop_notify_error", { error: safeErrorName(error) });
+  }
+  await deps.store.markShopNotified(outcome.fulfilmentId, result.ok ? result.state : result.code, result.ok).catch(() => undefined);
+  log(result.ok ? "info" : "warn", "shop_notified", { fulfilmentId: outcome.fulfilmentId, result: result.ok ? result.state : result.code });
 }
 
 /**
@@ -1081,19 +1312,31 @@ async function fulfil(params: {
 
   // 3. PDFs (the licence render marks codes USED on first success).
   let invoicePdf: Uint8Array;
-  let licencePdfs: Array<{ id: string; filename: string; content: Buffer }> = [];
+  let licencePdfs: Array<{ id: string; filename: string; content: Buffer; seal: string }> = [];
   try {
     invoicePdf = await deps.invoice.renderPdf(tenantId, invoice.id);
     // Licence PDFs only travel with the e-mail, which a replay never resends.
     for (const entry of params.replay ? [] : licenceOrders) {
       const rendered = await deps.renderLicencePdf({ tenantId, orderId: entry.order.id, actor });
       entry.order = rendered.order;
-      licencePdfs.push({ id: entry.order.id, filename: rendered.filename, content: rendered.pdf });
+      licencePdfs.push({ id: entry.order.id, filename: rendered.filename, content: rendered.pdf, seal: rendered.seal });
     }
     licencePdfs = uniqueFilenames(licencePdfs);
   } catch (error) {
     if (error instanceof LicenceOrderStateError) {
       return { fail: { status: 409, code: "LICENCE_CANCELLED", message: error.message, retryable: false } };
+    }
+    if (error instanceof LicenceCodeIntegrityError) {
+      log("error", "licence_code_check_failed", { check: error.check });
+      return {
+        fail: {
+          status: 409,
+          code: "LICENCE_CODE_CHECK_FAILED",
+          message: `Un code de licence ne correspond pas à celui importé (${error.check}) : rien n’a été envoyé, vérifiez le stock.`,
+          retryable: false,
+          details: { check: error.check },
+        },
+      };
     }
     log("error", "pdf_failed", { error: safeErrorName(error) });
     return { fail: { status: 500, code: "PDF_GENERATION_FAILED", message: "Échec de génération des PDF.", retryable: true } };
@@ -1114,6 +1357,36 @@ async function fulfil(params: {
     if (params.replay) {
       return { fail: { status: 409, code: "EMAIL_NOT_SENT", message: "Commande sans e-mail enregistré.", retryable: false } };
     }
+    // 4a. Last check of what is about to leave (pre-send-check.ts).
+    const attachedLicencePdfs = licencePdfs.filter((pdf) => !reviewed || reviewed.licenceOrderIds.includes(pdf.id));
+    const storedSeals = new Map<string, string>();
+    for (const pdf of attachedLicencePdfs) storedSeals.set(pdf.id, await deps.getCodeSeal(tenantId, pdf.id));
+    const failedChecks = preSendFailures({
+      order,
+      requestedLicences: payload.licences,
+      recipient: order.customer.email,
+      invoice,
+      expectedInvoiceFilename: invoiceFilename(invoice.number),
+      totals: { totalTolerance: params.invoiceConfig.totalTolerance, applyTimbre: params.invoiceConfig.applyTimbre },
+      licenceOrders,
+      invoiceAttachment: reviewed && !reviewed.includeInvoice ? null : invoiceAttachment,
+      licenceAttachments: attachedLicencePdfs.map((pdf) => ({ filename: pdf.filename, content: pdf.content, licenceOrderId: pdf.id, seal: pdf.seal })),
+      expectedLicenceOrderIds: reviewed ? reviewed.licenceOrderIds : licenceOrders.map((entry) => entry.order.id),
+      storedSeals,
+    });
+    if (failedChecks.length > 0) {
+      log("error", "pre_send_check_failed", { checks: failedChecks.join(",") });
+      return {
+        fail: {
+          status: 409,
+          code: "PRE_SEND_CHECK_FAILED",
+          message: `Vérification finale avant envoi échouée (${failedChecks.join(", ")}) : rien n’a été envoyé au client.`,
+          retryable: false,
+          details: { checks: failedChecks },
+        },
+      };
+    }
+    log("info", "pre_send_check_passed", { licences: attachedLicencePdfs.length });
     try {
       const sent = await deps.sendEmail({
         tenantId,
@@ -1125,9 +1398,7 @@ async function fulfil(params: {
         licenceNumbers: licenceOrders.map((entry) => entry.order.number),
         attachments: uniqueFilenames([
           ...(reviewed && !reviewed.includeInvoice ? [] : [invoiceAttachment]),
-          ...licencePdfs
-            .filter((pdf) => !reviewed || reviewed.licenceOrderIds.includes(pdf.id))
-            .map((pdf) => ({ filename: pdf.filename, content: pdf.content, contentType: "application/pdf" })),
+          ...attachedLicencePdfs.map((pdf) => ({ filename: pdf.filename, content: pdf.content, contentType: "application/pdf" })),
           ...(reviewed?.extraAttachments ?? []),
         ]),
         override: reviewed ? { subject: reviewed.subject, html: reviewed.html } : null,

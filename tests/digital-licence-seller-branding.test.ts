@@ -23,6 +23,7 @@ describe("licence documents seller branding", () => {
   it.each([
     ["kaspersky-plus-3p-1y", "ABCDE12345FGHIJ67890"],
     ["windows-11-pro", "BCDFGHJKMPQRTVWXY2346789B"],
+    ["office-pro-plus-2021", "BCDFGHJKMPQRTVWXY2346789B"],
     ["idm-1p-1y", "TSTID0A1B2C3D4E5F6G7"],
     ["idm-1p-lifetime", "TSTID0A1B2C3D4E5F6G7"],
   ])("prints no phone number on the %s document", async (sku, code) => {

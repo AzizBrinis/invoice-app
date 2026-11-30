@@ -44,6 +44,8 @@ function makeDeps(overrides: Partial<LicenceStockDeps> = {}) {
     { productSku: "idm-1p-1y", status: "AVAILABLE", count: 3 },
     { productSku: "idm-1p-1y", status: "USED", count: 40 },
     { productSku: "idm-1p-lifetime", status: "RESERVED", count: 2 },
+    { productSku: "office-pro-plus-2021", status: "AVAILABLE", count: 7 },
+    { productSku: "office-pro-plus-2021", status: "RESERVED", count: 2 },
     { productSku: "kaspersky-plus-3p-1y", status: "AVAILABLE", count: 500 },
   ]);
   const deps: Partial<LicenceStockDeps> = {
@@ -71,7 +73,7 @@ function makeDeps(overrides: Partial<LicenceStockDeps> = {}) {
   return { deps, getInventoryCounts };
 }
 
-const body = { schemaVersion: 1, skus: ["idm-1p-1y", "idm-1p-lifetime", "kaspersky-plus-3p-1y", "windows-11-pro"] };
+const body = { schemaVersion: 1, skus: ["idm-1p-1y", "idm-1p-lifetime", "kaspersky-plus-3p-1y", "windows-11-pro", "office-pro-plus-2021"] };
 
 describe("licence stock API", () => {
   it("returns AVAILABLE codes per SKU, capped at the per-request maximum", async () => {
@@ -86,6 +88,7 @@ describe("licence stock API", () => {
       { sku: "idm-1p-lifetime", available: 0 }, // reserved codes are not available
       { sku: "kaspersky-plus-3p-1y", available: MAX_LICENCE_QUANTITY }, // exact stock never exposed
       { sku: "windows-11-pro", available: 0 },
+      { sku: "office-pro-plus-2021", available: 7 },
     ]);
     expect(getInventoryCounts).toHaveBeenCalledWith(TENANT);
     expect(JSON.stringify(json)).not.toMatch(/code|hint/i);
