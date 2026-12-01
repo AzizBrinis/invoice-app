@@ -1,6 +1,7 @@
 import { WINDOWS_EDITION_DETAILS, type WindowsVariant } from "@/lib/digital-products/windows-catalog";
 import { formatLicenceCode, WINDOWS_CODE_FORMAT } from "@/lib/digital-products/licence-code-format";
 import { TECHNO_SMART_LOGO_DATA_URI } from "@/server/digital-products/assets/techno-smart-logo";
+import { ARROW_RIGHT_SVG } from "@/server/digital-products/licence-glyphs";
 import {
   escapeHtml,
   formatFrenchDate,
@@ -171,15 +172,13 @@ function artSvg(prefix: string) {
         <linearGradient id="${id("r1")}" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#0b2a9e" stop-opacity="0"/><stop offset=".35" stop-color="#1a4fff" stop-opacity=".75"/><stop offset=".75" stop-color="#5fb0ff" stop-opacity=".95"/><stop offset="1" stop-color="#d3ecff" stop-opacity=".9"/></linearGradient>
         <linearGradient id="${id("r2")}" x1="0" y1="1" x2="1" y2=".2"><stop offset="0" stop-color="#081a66" stop-opacity="0"/><stop offset=".4" stop-color="#1240d8" stop-opacity=".7"/><stop offset="1" stop-color="#3f8dff" stop-opacity=".85"/></linearGradient>
         <linearGradient id="${id("r3")}" x1="0" y1=".9" x2="1" y2="0"><stop offset="0" stop-color="#2a6bff" stop-opacity="0"/><stop offset=".5" stop-color="#7cc4ff" stop-opacity=".55"/><stop offset="1" stop-color="#ffffff" stop-opacity=".75"/></linearGradient>
-        <linearGradient id="${id("fade")}" x1="0" y1="0" x2="0" y2="1"><stop offset=".55" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient>
-        <linearGradient id="${id("fadeL")}" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#000"/><stop offset=".35" stop-color="#fff"/></linearGradient>
-        <mask id="${id("m")}"><rect width="600" height="450" fill="url(#${id("fade")})"/></mask>
-        <mask id="${id("m2")}"><rect width="600" height="450" fill="url(#${id("fadeL")})"/></mask>
-        <filter id="${id("soft")}" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="14"/></filter>
+        <radialGradient id="${id("glow")}" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#3a86ff" stop-opacity=".35"/><stop offset=".6" stop-color="#3a86ff" stop-opacity=".18"/><stop offset="1" stop-color="#3a86ff" stop-opacity="0"/></radialGradient>
+        <linearGradient id="${id("fade")}" x1="0" y1="0" x2="0" y2="1"><stop offset=".55" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff"/></linearGradient>
+        <linearGradient id="${id("fadeL")}" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#f6f9ff"/><stop offset=".35" stop-color="#f6f9ff" stop-opacity="0"/></linearGradient>
       </defs>
-      <g mask="url(#${id("m")})"><g mask="url(#${id("m2")})">
+      <g>
         <rect width="600" height="450" fill="url(#${id("g0")})"/>
-        <ellipse cx="430" cy="170" rx="150" ry="70" fill="#3a86ff" opacity=".35" filter="url(#${id("soft")})" transform="rotate(-24 430 170)"/>
+        <ellipse cx="430" cy="170" rx="190" ry="110" fill="url(#${id("glow")})" transform="rotate(-24 430 170)"/>
         <path d="M40 430 C170 360 250 220 380 170 C470 136 540 150 620 112 L620 168 C540 196 476 186 392 214 C270 256 190 380 90 450 Z" fill="url(#${id("r2")})"/>
         <path d="M120 450 C220 360 300 250 410 200 C500 160 560 168 620 140 L620 178 C560 200 506 206 424 236 C320 276 250 370 190 450 Z" fill="url(#${id("r1")})" opacity=".9"/>
         <path d="M210 450 C290 370 360 290 450 250 C520 218 572 214 620 200 L620 230 C574 242 530 252 466 282 C390 318 330 390 280 450 Z" fill="url(#${id("r2")})" opacity=".8"/>
@@ -187,7 +186,9 @@ function artSvg(prefix: string) {
         <path d="M60 440 C190 352 268 218 392 178 C480 148 548 156 620 124" fill="none" stroke="#ffffff" stroke-opacity=".9" stroke-width="1.1"/>
         <path d="M140 450 C240 360 318 252 424 210 C506 178 566 182 620 160" fill="none" stroke="#bfe0ff" stroke-opacity=".5" stroke-width=".8"/>
         <path d="M230 450 C304 374 372 300 458 262 C528 232 578 228 620 216" fill="none" stroke="#9fd0ff" stroke-opacity=".4" stroke-width=".7"/>
-      </g></g>
+      </g>
+      <rect width="600" height="450" fill="url(#${id("fadeL")})"/>
+      <rect width="600" height="450" fill="url(#${id("fade")})"/>
     </svg>`;
 }
 
@@ -260,8 +261,8 @@ function buildKeyPage(input: WindowsLicenceDocumentInput, code: string, index: n
       <h2 class="h2"><span class="n">Activation</span> Activer ${productName}</h2>
       <ol class="steps">
         <li><strong>Connectez l’ordinateur à Internet</strong><span>Wi-Fi ou câble Ethernet.</span></li>
-        <li><strong>Vérifiez l’édition installée</strong><span>Dans <span class="path">Paramètres <em>→</em> Système <em>→</em> Informations système</span>, l’édition doit être <b>${productName}</b>. Si Windows&nbsp;11 Famille est installé, suivez d’abord la page&nbsp;${pageCount}.</span></li>
-        <li><strong>Ouvrez la page Activation</strong><span><span class="path">Paramètres <em>→</em> Système <em>→</em> Activation</span> (raccourci&nbsp;: touche Windows&nbsp;+&nbsp;I).</span></li>
+        <li><strong>Vérifiez l’édition installée</strong><span>Dans <span class="path">Paramètres <em>${ARROW_RIGHT_SVG}</em> Système <em>${ARROW_RIGHT_SVG}</em> Informations système</span>, l’édition doit être <b>${productName}</b>. Si Windows&nbsp;11 Famille est installé, suivez d’abord la page&nbsp;${pageCount}.</span></li>
+        <li><strong>Ouvrez la page Activation</strong><span><span class="path">Paramètres <em>${ARROW_RIGHT_SVG}</em> Système <em>${ARROW_RIGHT_SVG}</em> Activation</span> (raccourci&nbsp;: touche Windows&nbsp;+&nbsp;I).</span></li>
         <li><strong>Sélectionnez «&nbsp;Modifier la clé de produit&nbsp;»</strong><span>Cliquez sur <b>Modifier</b> en regard de cette option.</span></li>
         <li><strong>Saisissez votre clé de produit</strong><span>Entrez la clé ci-dessus, puis <b>Suivant</b> et <b>Activer</b>.</span></li>
         <li><strong>Vérifiez l’activation</strong><span>La page Activation doit indiquer <b>État d’activation&nbsp;: Actif</b>.</span></li>
@@ -330,7 +331,7 @@ function buildNoticePage(input: WindowsLicenceDocumentInput, pageCount: number) 
   </div>
   <ol class="l-steps">
     <li><h3>Déconnectez temporairement Internet</h3><p>Désactivez le Wi-Fi ou débranchez le câble Ethernet.</p></li>
-    <li><h3>Ouvrez «&nbsp;Modifier la clé de produit&nbsp;»</h3><p><span class="path">Paramètres <em>→</em> Système <em>→</em> Activation <em>→</em> Modifier la clé de produit</span>, puis cliquez sur <b>Modifier</b>.</p></li>
+    <li><h3>Ouvrez «&nbsp;Modifier la clé de produit&nbsp;»</h3><p><span class="path">Paramètres <em>${ARROW_RIGHT_SVG}</em> Système <em>${ARROW_RIGHT_SVG}</em> Activation <em>${ARROW_RIGHT_SVG}</em> Modifier la clé de produit</span>, puis cliquez sur <b>Modifier</b>.</p></li>
     <li>
       <h3>Saisissez la clé générique publique</h3>
       <div class="generic" role="group" aria-label="Clé générique publique non activante">
@@ -340,7 +341,7 @@ function buildNoticePage(input: WindowsLicenceDocumentInput, pageCount: number) 
       </div>
     </li>
     <li><h3>Terminez le changement d’édition et redémarrez</h3><p>Cliquez sur <b>Suivant</b> et confirmez le passage à Windows&nbsp;11 Professionnel. Laissez l’opération se terminer sans éteindre l’ordinateur. Windows redémarre, éventuellement plusieurs fois.</p></li>
-    <li><h3>Reconnectez Internet et activez avec votre clé privée</h3><p>Retournez dans <span class="path">Paramètres <em>→</em> Système <em>→</em> Activation <em>→</em> Modifier la clé de produit</span>, saisissez votre clé achetée, puis <b>Suivant</b> et <b>Activer</b>. Vérifiez&nbsp;: <b>État d’activation&nbsp;: Actif</b>.</p></li>
+    <li><h3>Reconnectez Internet et activez avec votre clé privée</h3><p>Retournez dans <span class="path">Paramètres <em>${ARROW_RIGHT_SVG}</em> Système <em>${ARROW_RIGHT_SVG}</em> Activation <em>${ARROW_RIGHT_SVG}</em> Modifier la clé de produit</span>, saisissez votre clé achetée, puis <b>Suivant</b> et <b>Activer</b>. Vérifiez&nbsp;: <b>État d’activation&nbsp;: Actif</b>.</p></li>
   </ol>
   <div class="l-grid">
     <div class="panel">

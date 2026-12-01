@@ -5,6 +5,7 @@ import {
   type KasperskyVariant,
 } from "@/lib/digital-products/kaspersky-catalog";
 import { formatLicenceCode } from "@/lib/digital-products/licence-code-format";
+import { ARROW_UP_RIGHT_SVG, checkCssUrl } from "@/server/digital-products/licence-glyphs";
 
 /**
  * Server-side HTML for the Kaspersky activation card (A4, French). Ported from
@@ -115,7 +116,7 @@ const CSS = `
   .benefits-heading { font-size: 6.6pt; font-weight: 800; letter-spacing: .14em; opacity: .75; margin-bottom: 1mm; }
   .benefits-list { display: grid; grid-template-columns: repeat(3, 1fr); column-gap: 3mm; row-gap: 1.1mm; margin: 0; padding: 0; list-style: none; font-size: 7.5pt; font-weight: 550; line-height: 1.25; }
   .benefits-list li { position: relative; padding-left: 4mm; white-space: nowrap; }
-  .benefits-list li::before { content: "✓"; position: absolute; left: 0; color: #b3f0da; font-size: 8pt; font-weight: 800; }
+  .benefits-list li::before { content: ""; position: absolute; left: 0; top: .1em; width: 2.9mm; height: 2.9mm; background: ${checkCssUrl("#b3f0da")} center / contain no-repeat; }
   .document-body { height: 207mm; flex: 0 0 207mm; padding: 4mm 11mm; display: grid; grid-template-rows: 35mm 52mm 44mm 40mm 16mm; row-gap: 3mm; }
   .section-heading { color: var(--accent); font-size: 11.5pt; margin: 0; font-weight: 780; letter-spacing: -.028em; line-height: 1.24; }
   .tiny-label { font-size: 7.4pt; letter-spacing: .13em; font-weight: 800; }
@@ -160,7 +161,7 @@ const CSS = `
   .links-section .section-heading { font-size: 9.6pt; margin-bottom: 1.7mm; }
   .official-links { display: flex; flex-wrap: wrap; gap: 1.5mm 4mm; align-items: center; }
   .official-links a { font-size: 8pt; font-weight: 750; color: var(--accent); text-decoration: underline; text-decoration-thickness: .2mm; text-underline-offset: .7mm; }
-  .official-links a:not(:last-child)::after { content: "↗"; display: inline; margin-left: 1mm; font-size: 8.5pt; }
+  .official-links a .lg { margin-left: 1mm; width: .95em; height: .95em; }
   .support-footer { background: var(--band); color: #fff; flex: 0 0 20mm; height: 20mm; padding: 3.1mm 11mm; display: flex; align-items: center; justify-content: space-between; gap: 5mm; }
   .support-brand { font-size: 12pt; font-weight: 850; letter-spacing: .012em; white-space: nowrap; text-transform: uppercase; }
   .support-by { font-size: 7pt; opacity: .72; font-weight: 500; margin-top: 1.1mm; }
@@ -274,9 +275,9 @@ function buildSheet(input: LicenceDocumentInput, code: string, index: number) {
       <nav class="links-section">
         <h2 class="section-heading">Liens officiels Kaspersky</h2>
         <div class="official-links">
-          <a href="https://my.kaspersky.com/">Activation</a>
-          <a href="${escapeHtml(details.downloadUrl)}">Télécharger ${escapeHtml(productName)}</a>
-          <a href="https://www.kaspersky.com/activation-guide">Guide d’activation</a>
+          <a href="https://my.kaspersky.com/">Activation${ARROW_UP_RIGHT_SVG}</a>
+          <a href="${escapeHtml(details.downloadUrl)}">Télécharger ${escapeHtml(productName)}${ARROW_UP_RIGHT_SVG}</a>
+          <a href="https://www.kaspersky.com/activation-guide">Guide d’activation${ARROW_UP_RIGHT_SVG}</a>
           <a href="https://support.kaspersky.com/">Assistance officielle</a>
         </div>
       </nav>

@@ -8,6 +8,7 @@ import {
 } from "@/lib/digital-products/idm-catalog";
 import { formatLicenceCode, IDM_CODE_FORMAT } from "@/lib/digital-products/licence-code-format";
 import { TECHNO_SMART_LOGO_LIGHT_DATA_URI } from "@/server/digital-products/assets/techno-smart-logo";
+import { ARROW_RIGHT_SVG, ARROW_UP_RIGHT_SVG } from "@/server/digital-products/licence-glyphs";
 import {
   escapeHtml,
   formatFrenchDate,
@@ -211,7 +212,7 @@ function buildHelp(seller: LicenceSellerBranding) {
     contacts.push(`<a href="tel:${escapeHtml(seller.phone.replace(/[^+\d]/g, ""))}">${escapeHtml(seller.phone)}</a>`);
   }
   if (seller.website) {
-    contacts.push(`<a href="${escapeHtml(websiteHref(seller.website))}">${escapeHtml(websiteLabel(seller.website))} ↗</a>`);
+    contacts.push(`<a href="${escapeHtml(websiteHref(seller.website))}">${escapeHtml(websiteLabel(seller.website))}&nbsp;${ARROW_UP_RIGHT_SVG}</a>`);
   }
   return contacts.join("");
 }
@@ -258,8 +259,8 @@ function buildPage(input: IdmLicenceDocumentInput, code: string, index: number) 
       <div class="steps">
         <div class="step"><span class="step-number">1</span><div><h3>Télécharger</h3><p>Obtenez la dernière version originale depuis <a href="${IDM_DOWNLOAD_URL}">le site officiel d’IDM</a>.</p></div></div>
         <div class="step"><span class="step-number">2</span><div><h3>Installer</h3><p>Ouvrez le programme téléchargé et suivez l’assistant d’installation.</p></div></div>
-        <div class="step"><span class="step-number">3</span><div><h3>Activer</h3><p>Connectez-vous à Internet. Dans IDM, ouvrez « Registration → Registration » (ou son équivalent traduit), saisissez vos informations, collez votre numéro de série, puis validez.</p></div></div>
-        <div class="step"><span class="step-number">4</span><div><h3>Vérifier</h3><p>Dans « Help → About » (ou l’équivalent traduit), vérifiez la mention « Full » et votre nom d’enregistrement.</p></div></div>
+        <div class="step"><span class="step-number">3</span><div><h3>Activer</h3><p>Connectez-vous à Internet. Dans IDM, ouvrez « Registration ${ARROW_RIGHT_SVG} Registration » (ou son équivalent traduit), saisissez vos informations, collez votre numéro de série, puis validez.</p></div></div>
+        <div class="step"><span class="step-number">4</span><div><h3>Vérifier</h3><p>Dans « Help ${ARROW_RIGHT_SVG} About » (ou l’équivalent traduit), vérifiez la mention « Full » et votre nom d’enregistrement.</p></div></div>
       </div>
     </section>
     <section class="practical">
@@ -274,7 +275,7 @@ function buildPage(input: IdmLicenceDocumentInput, code: string, index: number) 
     <section class="resources">
       <h2 class="section-name">Liens officiels utiles</h2>
       <nav class="links" aria-label="Liens IDM">
-        <a href="${IDM_DOWNLOAD_URL}">Télécharger IDM ↗</a><a href="${IDM_REGISTRATION_HELP_URL}">Aide à l’activation ↗</a><a href="${IDM_RETRIEVE_URL}">Retrouver son code ↗</a>
+        <a href="${IDM_DOWNLOAD_URL}">Télécharger IDM&nbsp;${ARROW_UP_RIGHT_SVG}</a><a href="${IDM_REGISTRATION_HELP_URL}">Aide à l’activation&nbsp;${ARROW_UP_RIGHT_SVG}</a><a href="${IDM_RETRIEVE_URL}">Retrouver son code&nbsp;${ARROW_UP_RIGHT_SVG}</a>
       </nav>
       <p class="recovery"><strong>Code perdu ?</strong> La récupération officielle nécessite l’adresse e-mail de l’achat initial. En cas d’achat via un revendeur, contactez ${escapeHtml(seller.name)} si nécessaire.</p>
     </section>
