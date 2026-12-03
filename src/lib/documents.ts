@@ -398,3 +398,72 @@ export function currencyUnitToCents(
 // Deprecated aliases maintained for backwards compatibility
 export const centsToEuro = centsToCurrencyUnit;
 export const euroToCents = currencyUnitToCents;
+
+export type TargetTotalDiscountStatus =
+  | "exact"
+  | "approximate"
+  | "above_undiscounted_total"
+  | "below_minimum_total";
+
+export type TargetTotalDiscountResult = {
+  discountCents: number;
+  achievedTotalCents: number;
+  status: TargetTotalDiscountStatus;
+};
+
+/**
+ * Finds the global discount (HT, in minor units) that brings the document's
+ * total TTC as close as possible to `targetTotalCents`.
+ *
+ * `totalForDiscount` must return the total TTC for a given global discount;
+ * it is non-increasing in the discount, so a binary search finds the answer.
+ * Taxes and rounding can make some totals unreachable: the closest total is
+ * picked then (ties go to the lower total, so the client never pays more).
+ */
+export function findGlobalDiscountForTargetTotal(
+  targetTotalCents: number,
+  maxDiscountCents: number,
+  totalForDiscount: (discountCents: number) => number,
+): TargetTotalDiscountResult {
+  const target = Math.round(targetTotalCents);
+  const max = Math.max(0, Math.floor(maxDiscountCents));
+
+  const undiscountedTotal = totalForDiscount(0);
+  if (target >= undiscountedTotal) {
+    return {
+      discountCents: 0,
+      achievedTotalCents: undiscountedTotal,
+      status: target === undiscountedTotal ? "exact" : "above_undiscounted_total",
+    };
+  }
+
+  const fullyDiscountedTotal = totalForDiscount(max);
+  if (target <= fullyDiscountedTotal) {
+    return {
+      discountCents: max,
+      achievedTotalCents: fullyDiscountedTotal,
+      status: target === fullyDiscountedTotal ? "exact" : "below_minimum_total",
+    };
+  }
+
+  // Invariant: total(low) > target >= total(high).
+  let low = 0;
+  let high = max;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (totalForDiscount(middle) <= target) {
+      high = middle;
+    } else {
+      low = middle;
+    }
+  }
+
+  const highTotal = totalForDiscount(high);
+  if (highTotal === target) {
+    return { discountCents: high, achievedTotalCents: highTotal, status: "exact" };
+  }
+  const lowTotal = totalForDiscount(low);
+  return lowTotal - target < target - highTotal
+    ? { discountCents: low, achievedTotalCents: lowTotal, status: "approximate" }
+    : { discountCents: high, achievedTotalCents: highTotal, status: "approximate" };
+}

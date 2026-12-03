@@ -1,6 +1,10 @@
 "use client";
 
 import { DocumentDecimalInput } from "@/components/document-decimal-input";
+import {
+  DocumentTargetTotalInput,
+  resolveTargetTotalDiscount,
+} from "@/components/document-target-total-input";
 import { documentDecimalNumber, parseDocumentAmount } from "@/lib/document-precision";
 import { DocumentLinePriceInput, DocumentVatSelect } from "@/components/document-line-price-input";
 import { documentLinePricePayload, restoreDocumentLineTTC } from "@/lib/document-line-pricing";
@@ -152,6 +156,8 @@ export function InvoiceEditor({
       ? fromCents(defaultInvoice.globalDiscountAmountCents, initialCurrency)
       : "",
   );
+  // Final price (TTC) typed by the user: the global discount is derived from it.
+  const [globalTargetTotal, setGlobalTargetTotal] = useState("");
   const [lateFeeRate, setLateFeeRate] = useState<number | string>(
     defaultInvoice?.lateFeeRate ?? "",
   );
@@ -298,11 +304,8 @@ export function InvoiceEditor({
       ),
     );
 
-    const totalsResult = calculateDocumentTotals(
-      lineResults,
-      rateValue,
-      rateValue != null ? undefined : manualAmountCents,
-      {
+    const totalsFor = (discountRate?: number, discountAmountCents?: number) =>
+      calculateDocumentTotals(lineResults, discountRate, discountAmountCents, {
         taxConfiguration,
         applyFodec,
         applyTimbre,
@@ -313,17 +316,28 @@ export function InvoiceEditor({
               : taxConfiguration.fodec.rate
             : null,
         timbreAmountCents: applyTimbre ? toCents(timbreAmount, currency) : 0,
-      },
+      });
+
+    const targetResult = resolveTargetTotalDiscount(
+      globalTargetTotal,
+      currency,
+      lineResults.reduce((sum, line) => sum + line.totalHTCents, 0),
+      (discountCents) => totalsFor(undefined, discountCents).totalTTCCents,
     );
+    const totalsResult = targetResult
+      ? totalsFor(undefined, targetResult.discountCents)
+      : totalsFor(rateValue, rateValue != null ? undefined : manualAmountCents);
 
     return {
       computedLines: lineResults,
       totals: totalsResult,
+      targetResult,
     };
   }, [
     lines,
     globalDiscountRate,
     globalDiscountAmountManual,
+    globalTargetTotal,
     taxConfiguration,
     applyFodec,
     applyTimbre,
@@ -334,7 +348,7 @@ export function InvoiceEditor({
 
   const globalDiscountAppliedCents = totals.totals.globalDiscountAppliedCents;
   const globalDiscountAmountDisplay =
-    globalDiscountRate !== ""
+    globalDiscountRate !== "" || totals.targetResult
       ? fromCents(globalDiscountAppliedCents, currency)
       : globalDiscountAmountManual;
 
@@ -415,10 +429,12 @@ export function InvoiceEditor({
       issueDate,
       dueDate: dueDate || null,
       currency,
-      globalDiscountRate:
-        globalDiscountRate === "" ? null : documentDecimalNumber(globalDiscountRate),
-      globalDiscountAmountCents: globalDiscountRate !== "" || globalDiscountAmountManual === ""
-        ? null : parseDocumentAmount(globalDiscountAmountManual, currency),
+      globalDiscountRate: totals.targetResult || globalDiscountRate === ""
+        ? null : documentDecimalNumber(globalDiscountRate),
+      globalDiscountAmountCents: totals.targetResult
+        ? (totals.targetResult.discountCents > 0 ? totals.targetResult.discountCents : null)
+        : globalDiscountRate !== "" || globalDiscountAmountManual === ""
+          ? null : parseDocumentAmount(globalDiscountAmountManual, currency),
       notes: notes || null,
       terms: terms || null,
       lateFeeRate: lateFeeRate === "" ? null : Number(lateFeeRate),
@@ -1117,10 +1133,11 @@ export function InvoiceEditor({
                 name="globalDiscountRate"
                 min="0"
                 max="100"
-                value={globalDiscountRate}
+                value={totals.targetResult ? "" : globalDiscountRate}
                 onChange={(event) => {
                   setGlobalDiscountRate(event.target.value);
                   setGlobalDiscountAmountManual("");
+                  setGlobalTargetTotal("");
                 }}
               />
             </div>
@@ -1136,10 +1153,21 @@ export function InvoiceEditor({
                 onChange={(event) => {
                   setGlobalDiscountAmountManual(event.target.value);
                   setGlobalDiscountRate("");
+                  setGlobalTargetTotal("");
                 }}
               />
             </div>
           </div>
+          <DocumentTargetTotalInput
+            currency={currency}
+            value={globalTargetTotal}
+            result={totals.targetResult}
+            onChange={(value) => {
+              setGlobalTargetTotal(value);
+              setGlobalDiscountRate("");
+              setGlobalDiscountAmountManual("");
+            }}
+          />
 
           <div className="space-y-2">
             <label className="label" htmlFor="notes">
