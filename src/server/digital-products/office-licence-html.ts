@@ -93,8 +93,11 @@ const CSS = `
   .hero-apps .logo-slot{width:40px;height:40px}
   .hero-apps figcaption{font-size:7.8pt;font-weight:600;color:var(--ink-2)}
   /* Carte clé */
-  .keycard{position:relative;border-radius:16px;padding:4.5mm 6mm;margin-bottom:5mm;color:#fff;overflow:hidden;border:1.5px solid transparent;
-    background:radial-gradient(120% 140% at 100% 0%,#2b2f3a 0%,#15171c 55%,#0e0f12 100%) padding-box,var(--grad) border-box}
+  /* Fond et bordure dégradée dessinés en SVG : en CSS, Chromium les imprime en image (≈120 Ko). */
+  .keycard{position:relative;border-radius:16px;padding:calc(4.5mm + 1.5px) calc(6mm + 1.5px);margin-bottom:5mm;color:#fff;overflow:hidden;background:#15171c}
+  .keycard > .kc-bg{position:absolute;left:0;top:0;width:100%;height:100%;display:block}
+  .keycard > .kc-bg .kc-in{x:1.5px;y:1.5px;width:calc(100% - 3px);height:calc(100% - 3px);rx:14.5px}
+  .keycard > :not(.kc-bg){position:relative}
   .keycard-top{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:3mm}
   .keycard-top .label{display:flex;align-items:center;gap:8px;font-size:8pt;letter-spacing:.16em;text-transform:uppercase;font-weight:700}
   .keycard-top .label svg{width:17px;height:17px}
@@ -121,7 +124,7 @@ const CSS = `
   .cond.wide{grid-column:1 / -1}
   .cond .ci{width:24px;height:24px;border-radius:7px;display:grid;place-items:center;background:#fff4ee;color:var(--o2)}
   .cond .ci svg{width:14px;height:14px}
-  .cond.alert{border-color:rgba(200,16,46,.28);background:linear-gradient(90deg,rgba(200,16,46,.05),transparent 70%)}
+  .cond.alert{border-color:rgba(200,16,46,.28);background:#fdf5f6}
   .cond.alert .ci{background:var(--o1);color:#fff}
   .cond p{font-size:8.6pt;line-height:1.4}
   .cond a{word-break:break-all;font-weight:600}
@@ -242,6 +245,14 @@ function buildKeyPage(input: OfficeLicenceDocumentInput, code: string, index: nu
   </div>
 
   <div class="keycard">
+    <svg class="kc-bg" aria-hidden="true">
+      <defs>
+        <linearGradient id="kc-stroke-${index}" x1="0" y1="0" x2="1" y2=".35"><stop offset="0" stop-color="#C8102E"/><stop offset=".35" stop-color="#E0401C"/><stop offset=".7" stop-color="#F26B1D"/><stop offset="1" stop-color="#F9A11B"/></linearGradient>
+        <radialGradient id="kc-fill-${index}" cx="1" cy="0" r="1.25"><stop offset="0" stop-color="#2b2f3a"/><stop offset=".55" stop-color="#15171c"/><stop offset="1" stop-color="#0e0f12"/></radialGradient>
+      </defs>
+      <rect width="100%" height="100%" rx="16" fill="url(#kc-stroke-${index})"/>
+      <rect class="kc-in" fill="url(#kc-fill-${index})"/>
+    </svg>
     <div class="keycard-top">
       <div class="label">
         <svg viewBox="0 0 24 24" fill="none" stroke="#F9A11B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"></circle><path d="m10.7 12.3 9.3-9.3M16 7l3 3M14 9l2 2"></path></svg>

@@ -67,10 +67,10 @@ const CSS = `
   .kicker { margin: 0 0 2.2mm; font-size: 8pt; letter-spacing: .21em; color: #7fc9fe; font-weight: 800; }
   .hero h1 { font-size: 22.5pt; font-weight: 900; line-height: 1.02; letter-spacing: -.036em; margin: 0; max-width: 111mm; }
   .hero h1 span { display: block; }
-  .mark-disc { position: absolute; z-index: 2; width: 57mm; height: 57mm; right: 8mm; top: 13mm; filter: drop-shadow(0 6px 8px #000a27aa); }
+  .mark-disc { position: absolute; z-index: 2; width: 57mm; height: 57mm; right: 8mm; top: 13mm; }
   .key-panel {
     z-index: 3; position: relative; flex: 0 0 auto; margin: -10mm 12.5mm 0; background: #fff; border: 1.2px solid #cad7e7;
-    border-top: 1.5mm solid #146bd8; box-shadow: 0 7px 22px #173a671d; padding: 5mm 7mm 4.5mm;
+    border-top: 1.5mm solid #146bd8; box-shadow: 0 .7mm 0 #173a6712, 0 1.4mm 0 #173a670a; padding: 5mm 7mm 4.5mm;
   }
   .key-head { display: flex; justify-content: space-between; gap: 10mm; align-items: center; }
   .label-upper { font-size: 8pt; letter-spacing: .17em; font-weight: 900; color: #174c98; }
@@ -163,7 +163,10 @@ function markSvg(prefix: string) {
         <linearGradient id="${id("arrowFront")}" x1=".15" y1="0" x2=".85" y2=".95"><stop stop-color="#60ff37"/><stop offset=".45" stop-color="#24ca2a"/><stop offset="1" stop-color="#059b2b"/></linearGradient>
         <linearGradient id="${id("arrowSide")}" x1="0" y1="0" x2="1" y2=".8"><stop stop-color="#077c20"/><stop offset="1" stop-color="#003d15"/></linearGradient>
         <clipPath id="${id("sphereClip")}"><circle cx="305" cy="203" r="145"/></clipPath>
+        <radialGradient id="${id("shadow")}"><stop offset="0" stop-color="#000a27" stop-opacity=".55"/><stop offset=".72" stop-color="#000a27" stop-opacity=".5"/><stop offset="1" stop-color="#000a27" stop-opacity="0"/></radialGradient>
       </defs>
+      <!-- Soft shadow drawn with a gradient: a CSS drop-shadow filter makes Chromium print the whole mark as a bitmap. -->
+      <circle cx="305" cy="217" r="185" fill="url(#${id("shadow")})"/>
       <path d="M243 155C148 107 53 161 65 267c12 104 113 152 251 125" stroke="#073d85" stroke-width="48" fill="none" opacity=".67"/>
       <path d="M245 148C125 109 56 175 73 258c20 110 136 152 253 106" stroke="url(#${id("blueRing")})" stroke-width="37" fill="none"/>
       <path d="M250 137C132 111 63 175 91 251c30 82 114 116 239 82" stroke="url(#${id("greenRing")})" stroke-width="30" fill="none"/>
