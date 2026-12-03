@@ -3,6 +3,62 @@ import { __testables as messagingJobsTestables } from "@/server/messaging-jobs";
 import { __testables as messagingTestables } from "@/server/messaging";
 import type { MailboxListItem } from "@/server/messaging";
 
+function candidate(
+  overrides: Partial<{
+    userId: string;
+    autoReplyEnabled: boolean;
+    vacationModeEnabled: boolean;
+    vacationStartDate: Date | null;
+    vacationEndDate: Date | null;
+    autoForwardActive: boolean;
+    hasRules: boolean;
+  }> = {},
+) {
+  return {
+    userId: "tenant",
+    autoReplyEnabled: false,
+    vacationModeEnabled: false,
+    vacationStartDate: null,
+    vacationEndDate: null,
+    autoForwardActive: false,
+    hasRules: false,
+    ...overrides,
+  };
+}
+
+function fakeRuntime(overrides: Record<string, unknown> = {}) {
+  return {
+    enqueueJob: vi.fn(async ({ type }: { type: string }) => ({
+      deduped: false,
+      job: { id: `job-${type}` },
+    })),
+    processJobQueue: vi.fn(async () => ({
+      processed: 0,
+      completed: 0,
+      failed: 0,
+      retried: 0,
+      skipped: 0,
+      details: [],
+    })),
+    runScheduledEmailDispatchCycle: vi.fn(),
+    runInboxAutomationSweepForUser: vi.fn(),
+    processInboxMessageAutomation: vi.fn(),
+    forwardInboxMessageForUser: vi.fn(),
+    isMessagingLocalSyncServerEnabled: vi.fn(() => false),
+    getMessagingLocalSyncPreference: vi.fn(async () => false),
+    listMessagingMailboxLocalSyncStates: vi.fn(),
+    syncMessagingMailboxToLocal: vi.fn(),
+    syncMessagingMailboxesToLocal: vi.fn(),
+    purgeMessagingLocalSyncData: vi.fn(),
+    findInboxAutomationCandidates: vi.fn(async () => []),
+    findEnabledLocalSyncUsers: vi.fn(async () => []),
+    findLocalSyncStatesForUsers: vi.fn(async () => []),
+    findUsersWithLocalSyncData: vi.fn(async () => []),
+    findLocalSyncSettings: vi.fn(async () => []),
+    ...overrides,
+  };
+}
+
 describe("messaging job scheduler", () => {
   it("schedules auto replies when the standard autoresponder is enabled", () => {
     const { shouldScheduleAutoReply } = messagingJobsTestables;
@@ -79,8 +135,8 @@ describe("messaging job scheduler", () => {
       })),
       processJobQueue,
       runScheduledEmailDispatchCycle: vi.fn(),
-      runAutomatedReplySweepForUser: vi.fn(),
-      runAutoForwardSweepForUser: vi.fn(),
+      runInboxAutomationSweepForUser: vi.fn(),
+      processInboxMessageAutomation: vi.fn(),
       forwardInboxMessageForUser: vi.fn(),
       isMessagingLocalSyncServerEnabled: vi.fn(() => true),
       getMessagingLocalSyncPreference: vi.fn(async () => true),
@@ -88,8 +144,7 @@ describe("messaging job scheduler", () => {
       syncMessagingMailboxToLocal: vi.fn(),
       syncMessagingMailboxesToLocal: vi.fn(),
       purgeMessagingLocalSyncData: vi.fn(),
-      findAutoReplyCandidates: vi.fn(async () => []),
-      findAutoForwardCandidates: vi.fn(async () => []),
+      findInboxAutomationCandidates: vi.fn(async () => []),
       findEnabledLocalSyncUsers: vi.fn(async () => ["tenant-a"]),
       findLocalSyncStatesForUsers: vi.fn(async () => []),
       findUsersWithLocalSyncData: vi.fn(async () => []),
@@ -113,7 +168,7 @@ describe("messaging job scheduler", () => {
     );
   });
 
-  it("schedules auto-forward sweeps for enabled tenants", async () => {
+  it("schedules one inbox automation sweep per tenant with something enabled", async () => {
     const { scheduleMessagingCronTickWithRuntime } = messagingJobsTestables;
     const enqueueJob = vi.fn(async ({ type }: { type: string }) => ({
       deduped: false,
@@ -125,8 +180,8 @@ describe("messaging job scheduler", () => {
       enqueueJob,
       processJobQueue: vi.fn(),
       runScheduledEmailDispatchCycle: vi.fn(),
-      runAutomatedReplySweepForUser: vi.fn(),
-      runAutoForwardSweepForUser: vi.fn(),
+      runInboxAutomationSweepForUser: vi.fn(),
+      processInboxMessageAutomation: vi.fn(),
       forwardInboxMessageForUser: vi.fn(),
       isMessagingLocalSyncServerEnabled: vi.fn(() => true),
       getMessagingLocalSyncPreference: vi.fn(async () => true),
@@ -134,8 +189,11 @@ describe("messaging job scheduler", () => {
       syncMessagingMailboxToLocal: vi.fn(),
       syncMessagingMailboxesToLocal: vi.fn(),
       purgeMessagingLocalSyncData: vi.fn(),
-      findAutoReplyCandidates: vi.fn(async () => []),
-      findAutoForwardCandidates: vi.fn(async () => ["tenant-forward"]),
+      findInboxAutomationCandidates: vi.fn(async () => [
+        candidate({ userId: "tenant-forward", autoForwardActive: true }),
+        candidate({ userId: "tenant-rules", hasRules: true }),
+        candidate({ userId: "tenant-idle" }),
+      ]),
       findEnabledLocalSyncUsers: vi.fn(async () => []),
       findLocalSyncStatesForUsers: vi.fn(async () => []),
       findUsersWithLocalSyncData: vi.fn(async () => []),
@@ -148,23 +206,28 @@ describe("messaging job scheduler", () => {
       "email",
     );
 
-    expect(result.scheduled.autoForwards).toEqual({
-      requested: 1,
-      enqueued: 1,
+    expect(result.scheduled.inboxAutomations).toEqual({
+      requested: 2,
+      enqueued: 2,
       deduped: 0,
     });
-    expect(enqueueJob).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: "messaging.syncInboxAutoForwards",
-        payload: {
-          userId: "tenant-forward",
-          bootstrapMode: "skip",
-        },
-      }),
+    for (const userId of ["tenant-forward", "tenant-rules"]) {
+      expect(enqueueJob).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "messaging.syncInboxAutomations",
+          payload: { userId, bootstrapMode: "skip" },
+        }),
+      );
+    }
+    expect(enqueueJob).not.toHaveBeenCalledWith(
+      expect.objectContaining({ payload: expect.objectContaining({ userId: "tenant-idle" }) }),
+    );
+    expect(enqueueJob).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "messaging.syncInboxAutoForwards" }),
     );
   });
 
-  it("keeps email automation running if auto-forward candidate lookup fails", async () => {
+  it("keeps scheduled e-mails running if the automation candidate lookup fails", async () => {
     const { scheduleMessagingCronTickWithRuntime } = messagingJobsTestables;
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const enqueueJob = vi.fn(async ({ type }: { type: string }) => ({
@@ -177,8 +240,8 @@ describe("messaging job scheduler", () => {
       enqueueJob,
       processJobQueue: vi.fn(),
       runScheduledEmailDispatchCycle: vi.fn(),
-      runAutomatedReplySweepForUser: vi.fn(),
-      runAutoForwardSweepForUser: vi.fn(),
+      runInboxAutomationSweepForUser: vi.fn(),
+      processInboxMessageAutomation: vi.fn(),
       forwardInboxMessageForUser: vi.fn(),
       isMessagingLocalSyncServerEnabled: vi.fn(() => true),
       getMessagingLocalSyncPreference: vi.fn(async () => true),
@@ -186,8 +249,7 @@ describe("messaging job scheduler", () => {
       syncMessagingMailboxToLocal: vi.fn(),
       syncMessagingMailboxesToLocal: vi.fn(),
       purgeMessagingLocalSyncData: vi.fn(),
-      findAutoReplyCandidates: vi.fn(async () => []),
-      findAutoForwardCandidates: vi.fn(async () => {
+      findInboxAutomationCandidates: vi.fn(async () => {
         throw new Error("bad forwarding settings");
       }),
       findEnabledLocalSyncUsers: vi.fn(async () => []),
@@ -206,16 +268,106 @@ describe("messaging job scheduler", () => {
       deduped: false,
       jobId: "job-messaging.dispatchScheduledEmails",
     });
-    expect(result.scheduled.autoForwards).toEqual({
+    expect(result.scheduled.inboxAutomations).toEqual({
       requested: 0,
       enqueued: 0,
       deduped: 0,
     });
     expect(warnSpy).toHaveBeenCalledWith(
-      "[messaging-auto-forward] candidate lookup failed",
+      "[messaging-automation] candidate lookup failed",
       expect.any(Error),
     );
     warnSpy.mockRestore();
+  });
+});
+
+describe("inbox automation scheduling", () => {
+  const {
+    shouldScheduleInboxAutomation,
+    createMessagingJobHandlers,
+    runInboxAutomationsNowWithRuntime,
+    INBOX_AUTOMATION_JOB_TYPES,
+  } = messagingJobsTestables;
+  const now = new Date("2026-12-03T10:00:00Z");
+
+  it("keeps sweeping while a vacation is scheduled, and stops after it ends", () => {
+    const vacation = {
+      vacationModeEnabled: true,
+      vacationStartDate: new Date("2026-12-20T00:00:00Z"),
+      vacationEndDate: new Date("2026-12-31T00:00:00Z"),
+    };
+    expect(shouldScheduleInboxAutomation(candidate(vacation), now)).toBe(true);
+    expect(
+      shouldScheduleInboxAutomation(
+        candidate(vacation),
+        new Date("2027-01-02T00:00:00Z"),
+      ),
+    ).toBe(false);
+  });
+
+  it("sweeps for rules or forwarding even without any auto-reply", () => {
+    expect(shouldScheduleInboxAutomation(candidate({ hasRules: true }), now)).toBe(true);
+    expect(
+      shouldScheduleInboxAutomation(candidate({ autoForwardActive: true }), now),
+    ).toBe(true);
+    expect(shouldScheduleInboxAutomation(candidate(), now)).toBe(false);
+  });
+
+  it("routes legacy sweep jobs and per-message jobs to the new engine", async () => {
+    const runtime = fakeRuntime();
+    const handlers = createMessagingJobHandlers(runtime as never);
+    for (const type of [
+      "messaging.syncInboxAutoReplies",
+      "messaging.syncInboxAutoForwards",
+      "messaging.syncInboxAutomations",
+    ]) {
+      await handlers[type]!({
+        job: { type } as never,
+        payload: { userId: "tenant", bootstrapMode: "skip" },
+      });
+    }
+    expect(runtime.runInboxAutomationSweepForUser).toHaveBeenCalledTimes(3);
+
+    await handlers["messaging.inboxMessageAutomation"]!({
+      job: { type: "messaging.inboxMessageAutomation" } as never,
+      payload: { userId: "tenant", mailbox: "inbox", uidValidity: 7, uid: 42 },
+    });
+    expect(runtime.processInboxMessageAutomation).toHaveBeenCalledWith({
+      userId: "tenant",
+      mailbox: "inbox",
+      uidValidity: 7,
+      uid: 42,
+    });
+  });
+
+  it("runs the sweep and its message jobs at once when the app sees new mail", async () => {
+    const runtime = fakeRuntime();
+    const result = await runInboxAutomationsNowWithRuntime(
+      { userId: "tenant", now },
+      runtime as never,
+    );
+    expect(result.deduped).toBe(false);
+    expect(runtime.enqueueJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "messaging.syncInboxAutomations",
+        dedupeKey: expect.stringMatching(/^tenant:now:/),
+      }),
+    );
+    expect(runtime.processJobQueue).toHaveBeenCalledWith(
+      expect.objectContaining({ allowedTypes: INBOX_AUTOMATION_JOB_TYPES }),
+    );
+  });
+
+  it("does not run again when a sweep was just triggered", async () => {
+    const runtime = fakeRuntime({
+      enqueueJob: vi.fn(async () => ({ deduped: true, job: { id: "job-1" } })),
+    });
+    const result = await runInboxAutomationsNowWithRuntime(
+      { userId: "tenant", now },
+      runtime as never,
+    );
+    expect(result.deduped).toBe(true);
+    expect(runtime.processJobQueue).not.toHaveBeenCalled();
   });
 });
 

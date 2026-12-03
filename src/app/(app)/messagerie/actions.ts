@@ -8,6 +8,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { callSelectedModel } from "@/server/assistant/providers";
+import { hasActiveReplyAutomation } from "@/server/messaging-automations";
 import {
   sendEmailMessage,
   testImapConnection,
@@ -16,6 +17,7 @@ import {
   updateMessagingConnections,
   updateMessagingAutoReplySettings,
   updateMessagingAutoForwardSettings,
+  resetInboxAutomationCursor,
   updateMessagingSenderIdentity,
   updateEmailTrackingPreference,
   getMessagingSettingsSummary,
@@ -957,7 +959,8 @@ export async function updateAutoReplySettingsAction(
   formData: FormData,
 ): Promise<ActionResult> {
   try {
-    await requireMessagingUser();
+    const user = await requireMessagingUser();
+    const userId = resolveMessagingUserId(user);
     const parsed = autoReplySettingsSchema.parse(
       Object.fromEntries(formData),
     );
@@ -994,6 +997,10 @@ export async function updateAutoReplySettingsAction(
       };
     }
 
+    const replyAutomationWasActive = await hasActiveReplyAutomation(userId).catch(
+      () => true,
+    );
+
     await updateMessagingAutoReplySettings({
       autoReplyEnabled: parsed.autoReplyEnabled,
       autoReplySubject: parsed.autoReplySubject,
@@ -1005,6 +1012,16 @@ export async function updateAutoReplySettingsAction(
       vacationEndDate: vacationEnd,
       vacationBackupEmail: parsed.vacationBackupEmail,
     });
+
+    // Switched on after a quiet period: answer only mail arriving from now on.
+    if (
+      !replyAutomationWasActive &&
+      (parsed.autoReplyEnabled || parsed.vacationModeEnabled)
+    ) {
+      await resetInboxAutomationCursor(userId).catch((error) => {
+        console.warn("[messaging-automation] curseur non réinitialisé", error);
+      });
+    }
 
     revalidatePath("/messagerie/parametres");
 

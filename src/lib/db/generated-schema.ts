@@ -6503,6 +6503,38 @@ export const modelSchema = {
         "relationToFields": [],
         "relationOnDelete": null
       },
+      "attempts": {
+        "name": "attempts",
+        "kind": "scalar",
+        "type": "Int",
+        "isList": false,
+        "isRequired": true,
+        "isUnique": false,
+        "isId": false,
+        "hasDefaultValue": true,
+        "default": 0,
+        "isUpdatedAt": false,
+        "relationName": null,
+        "relationFromFields": [],
+        "relationToFields": [],
+        "relationOnDelete": null
+      },
+      "nextAttemptAt": {
+        "name": "nextAttemptAt",
+        "kind": "scalar",
+        "type": "DateTime",
+        "isList": false,
+        "isRequired": false,
+        "isUnique": false,
+        "isId": false,
+        "hasDefaultValue": false,
+        "default": null,
+        "isUpdatedAt": false,
+        "relationName": null,
+        "relationFromFields": [],
+        "relationToFields": [],
+        "relationOnDelete": null
+      },
       "createdAt": {
         "name": "createdAt",
         "kind": "scalar",

@@ -187,7 +187,13 @@ export function ScheduledEmailsClient({ items }: ScheduledEmailsClientProps) {
               <div className="flex flex-col items-start gap-2">
                 <Badge variant={statusMeta.variant}>{statusMeta.label}</Badge>
                 {entry.failureReason ? (
-                  <p className="text-xs text-red-600 dark:text-red-400">
+                  <p
+                    className={
+                      entry.status === "FAILED"
+                        ? "text-xs text-red-600 dark:text-red-400"
+                        : "text-xs text-amber-600 dark:text-amber-400"
+                    }
+                  >
                     {entry.failureReason}
                   </p>
                 ) : null}

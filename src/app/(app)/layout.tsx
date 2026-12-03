@@ -118,6 +118,7 @@ const FULL_APP_NAV_ITEMS: NavItem[] = [
       { label: "Reçus", href: "/messagerie/recus" },
       { label: "Envoyés", href: "/messagerie/envoyes" },
       { label: "Planifiés", href: "/messagerie/planifies" },
+      { label: "Automatisations", href: "/messagerie/automatisations" },
       { label: "Brouillons", href: "/messagerie/brouillons" },
       { label: "Spam", href: "/messagerie/spam" },
       { label: "Corbeille", href: "/messagerie/corbeille" },

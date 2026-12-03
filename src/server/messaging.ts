@@ -9,16 +9,13 @@ import type {
 import { Readable } from "node:stream";
 import { cache } from "react";
 import { headers } from "next/headers";
+import { after } from "next/server";
 import nodemailer, { type SendMailOptions, type Transporter } from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer";
 import addressParser from "nodemailer/lib/addressparser";
 import { simpleParser, type Attachment, type ParsedMail } from "mailparser";
 import { createHash, randomUUID } from "node:crypto";
-import type {
-  MessagingAutoReplyType,
-  MessagingRecipientType,
-  MessagingInboxSyncState,
-} from "@/lib/db/prisma";
+import type { MessagingRecipientType } from "@/lib/db/prisma";
 import { Prisma } from "@/lib/db/prisma-server";
 import { prisma } from "@/lib/db";
 import { getSessionTokenFromCookie, requireUser } from "@/lib/auth";
@@ -31,7 +28,6 @@ import {
   DEFAULT_AUTO_REPLY_SUBJECT,
   DEFAULT_VACATION_BODY,
   DEFAULT_VACATION_SUBJECT,
-  renderVacationTemplate,
 } from "@/lib/messaging/auto-reply";
 import {
   prepareEmailTracking,
@@ -69,15 +65,12 @@ const RECIPIENT_TYPE_MAP = {
 const AUTO_REPLY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const AUTO_REPLY_BOOTSTRAP_LOOKBACK = 150;
 const AUTO_REPLY_FETCH_LIMIT = 200;
-const AUTO_FORWARD_BOOTSTRAP_LOOKBACK = 150;
-const AUTO_FORWARD_FETCH_LIMIT = 200;
 const AUTO_FORWARD_MAX_RECIPIENTS = 25;
 const AUTO_FORWARD_MAX_ATTEMPTS = 5;
 const AUTO_FORWARD_RETRY_BACKOFF_MS = 2 * 60 * 1000;
 const AUTO_FORWARD_STALE_SENDING_MS = 30 * 60 * 1000;
 const AUTO_FORWARD_JOB_PRIORITY = 70;
 const SPAM_ANALYSIS_CONCURRENCY = 4;
-const AUTO_REPLY_METADATA_CONCURRENCY = 4;
 const DEFAULT_SMTP_CONNECTION_TIMEOUT_MS = 15_000;
 const DEFAULT_SMTP_GREETING_TIMEOUT_MS = 10_000;
 const DEFAULT_SMTP_SOCKET_TIMEOUT_MS = 60_000;
@@ -86,14 +79,6 @@ const DEFAULT_IMAP_GREETING_TIMEOUT_MS = 10_000;
 const DEFAULT_IMAP_SOCKET_TIMEOUT_MS = 120_000;
 
 type AutoReplyProcessMode = "process" | "skip";
-
-type AutoReplyProcessResult = {
-  scanned: number;
-  considered: number;
-  replied: number;
-  lastSeenUid: number;
-  bootstrapped: boolean;
-};
 
 export const AUTO_FORWARD_INBOX_MESSAGE_JOB_TYPE =
   "messaging.autoForwardInboxMessage";
@@ -113,6 +98,39 @@ export type AutoForwardProcessResult = {
   failed: number;
   lastSeenUid: number;
   bootstrapped: boolean;
+};
+
+// One IMAP pass per user feeds every inbox automation: the global
+// auto-forward (its own per-message job) and the automation rules plus the
+// standard/vacation auto-reply (one per-message job each).
+export const INBOX_AUTOMATION_SWEEP_JOB_TYPE = "messaging.syncInboxAutomations";
+export const INBOX_AUTOMATION_MESSAGE_JOB_TYPE =
+  "messaging.inboxMessageAutomation";
+const INBOX_AUTOMATION_JOB_PRIORITY = 75;
+const INBOX_AUTOMATION_MAX_ATTEMPTS = 5;
+const INBOX_AUTOMATION_RETRY_BACKOFF_MS = 2 * 60 * 1000;
+
+export type InboxAutomationMessageJobPayload = {
+  userId: string;
+  mailbox: "inbox";
+  uidValidity: number;
+  uid: number;
+};
+
+export type InboxAutomationQueueResult = {
+  considered: number;
+  queued: number;
+  deduped: number;
+  failed: number;
+  lastSeenUid: number;
+  bootstrapped: boolean;
+  active: boolean;
+};
+
+export type InboxAutomationSweepResult = {
+  scanned: number;
+  forward: AutoForwardProcessResult | null;
+  automation: InboxAutomationQueueResult | null;
 };
 
 function readPositiveIntegerEnv(name: string, fallback: number): number {
@@ -1539,7 +1557,9 @@ async function readAttachmentContent(attachment: Attachment): Promise<Buffer> {
 
 function formatError(prefix: string, error: unknown): Error {
   if (error instanceof Error) {
-    return new Error(`${prefix}: ${error.message}`);
+    // Keep the SMTP error (code, responseCode) so callers can tell a refused
+    // connection from a message the server may already have accepted.
+    return new Error(`${prefix}: ${error.message}`, { cause: error });
   }
   return new Error(`${prefix}: erreur inconnue`);
 }
@@ -2421,7 +2441,7 @@ export async function updateMessagingConnections(
   }
 }
 
-type IncomingMessageMetadata = {
+export type IncomingMessageMetadata = {
   uid: number;
   messageId: string | null;
   subject: string;
@@ -2615,258 +2635,6 @@ async function loadIncomingMessageMetadata(
   };
 }
 
-async function processAutoReplies(params: {
-  userId: string;
-  client: ImapFlow;
-  credentials: MessagingCredentials;
-  messages: MailboxListItem[];
-  prefetchedMessages?: Map<number, PrefetchedRawMessage> | null;
-  options?: {
-    bootstrapMode?: AutoReplyProcessMode;
-    existingState?: MessagingInboxSyncState | null;
-  };
-}): Promise<AutoReplyProcessResult> {
-  const { userId, client, credentials, messages, prefetchedMessages } = params;
-  const bootstrapMode = params.options?.bootstrapMode ?? "process";
-  const providedState = params.options?.existingState ?? null;
-  const syncState =
-    providedState ??
-    (await prisma.messagingInboxSyncState.findUnique({
-      where: { userId },
-    }));
-  const lastSeenUid = syncState?.lastInboxAutoReplyUid ?? 0;
-  const selection = selectAutoReplyCandidates(messages, lastSeenUid, bootstrapMode);
-  const summary: AutoReplyProcessResult = {
-    scanned: messages.length,
-    considered: selection.candidates.length,
-    replied: 0,
-    lastSeenUid: selection.highestUid,
-    bootstrapped: selection.bootstrapped,
-  };
-
-  const smtp = credentials.smtp;
-  if (!smtp) {
-    await persistInboxSyncState({
-      userId,
-      highestUid: selection.highestUid,
-      hadReply: false,
-      previousState: syncState ?? null,
-    });
-    if (selection.candidates.length) {
-      console.warn(
-        "Réponses automatiques ignorées car SMTP est incomplet pour l'utilisateur",
-        userId,
-      );
-    }
-    return summary;
-  }
-
-  if (!selection.candidates.length) {
-    await persistInboxSyncState({
-      userId,
-      highestUid: selection.highestUid,
-      hadReply: false,
-      previousState: syncState ?? null,
-    });
-    return summary;
-  }
-
-  const now = new Date();
-  const vacationActive = isVacationModeActive(credentials.vacation, now);
-  const standardEnabled = credentials.autoReply.enabled && !vacationActive;
-  if (!vacationActive && !standardEnabled) {
-    await persistInboxSyncState({
-      userId,
-      highestUid: selection.highestUid,
-      hadReply: false,
-      previousState: syncState ?? null,
-    });
-    return summary;
-  }
-
-  const ownAddress = normalizeEmailAddress(
-    smtp.fromEmail ?? smtp.user ?? credentials.fromEmail,
-  );
-
-  const metadataEntries: Array<{
-    uid: number;
-    messageId: string | null;
-    subject: string;
-    targetAddress: string;
-    normalizedAddress: string;
-    parsed: ParsedMail;
-  }> = [];
-
-  await runConcurrentBatches(
-    selection.candidates,
-    AUTO_REPLY_METADATA_CONCURRENCY,
-    async (entry) => {
-      const metadata = await loadIncomingMessageMetadata(
-        client,
-        entry.uid,
-        prefetchedMessages?.get(entry.uid),
-      );
-      if (!metadata) {
-        return;
-      }
-      const targetAddress = metadata.replyToAddress ?? metadata.fromAddress;
-      if (!targetAddress) {
-        return;
-      }
-      const normalized = normalizeEmailAddress(targetAddress);
-      if (!normalized) {
-        return;
-      }
-      if (ownAddress && normalized === ownAddress) {
-        return;
-      }
-      if (shouldSkipAutoResponse(metadata.parsed, targetAddress)) {
-        return;
-      }
-      metadataEntries.push({
-        uid: entry.uid,
-        messageId: metadata.messageId,
-        subject: metadata.subject,
-        targetAddress,
-        normalizedAddress: normalized,
-        parsed: metadata.parsed,
-      });
-    },
-  );
-
-  if (!metadataEntries.length) {
-    await persistInboxSyncState({
-      userId,
-      highestUid: selection.highestUid,
-      hadReply: false,
-      previousState: syncState ?? null,
-    });
-    return summary;
-  }
-
-  const uniqueSenders = Array.from(
-    new Set(metadataEntries.map((item) => item.normalizedAddress)),
-  );
-  const cutoff = new Date(Date.now() - AUTO_REPLY_COOLDOWN_MS);
-
-  const recentLogs = uniqueSenders.length
-    ? await prisma.messagingAutoReplyLog.findMany({
-        where: {
-          userId,
-          senderEmail: { in: uniqueSenders },
-          sentAt: { gte: cutoff },
-        },
-        select: {
-          senderEmail: true,
-          replyType: true,
-          sentAt: true,
-        },
-      })
-    : [];
-
-  const recentLogMap = new Map<
-    string,
-    { replyType: MessagingAutoReplyType; sentAt: Date }
-  >();
-  for (const log of recentLogs) {
-    const existing = recentLogMap.get(log.senderEmail);
-    if (!existing || existing.sentAt < log.sentAt) {
-      recentLogMap.set(log.senderEmail, {
-        replyType: log.replyType,
-        sentAt: log.sentAt,
-      });
-    }
-  }
-
-  const transporter = createSmtpTransport(smtp);
-
-  for (const entry of metadataEntries) {
-    const replyType: MessagingAutoReplyType = vacationActive
-      ? "VACATION"
-      : "STANDARD";
-
-    const lastLog = recentLogMap.get(entry.normalizedAddress);
-    if (lastLog) {
-      const withinCooldown =
-        Date.now() - lastLog.sentAt.getTime() < AUTO_REPLY_COOLDOWN_MS;
-      if (withinCooldown && lastLog.replyType === replyType) {
-        continue;
-      }
-      if (!withinCooldown) {
-        recentLogMap.delete(entry.normalizedAddress);
-      }
-    }
-
-    const payload =
-      replyType === "VACATION"
-        ? {
-            subject: credentials.vacation.subject,
-            body: renderVacationTemplate(
-              credentials.vacation.message,
-              {
-                returnDate: formatVacationReturnDate(
-                  credentials.vacation.endDate,
-                ),
-                backupEmail:
-                  credentials.vacation.backupEmail ??
-                  credentials.fromEmail ??
-                  smtp.fromEmail ??
-                  smtp.user,
-                defaultReturnText: "bientôt",
-                defaultBackupText: "notre équipe support",
-              },
-            ),
-          }
-        : {
-            subject: credentials.autoReply.subject,
-            body: credentials.autoReply.body,
-          };
-
-    if (!payload.body.trim().length) {
-      continue;
-    }
-
-    try {
-      await sendAutomatedReplyEmail({
-        transporter,
-        smtp,
-        imap: credentials.imap,
-        senderName: credentials.senderName,
-        senderLogoUrl: credentials.senderLogoUrl,
-        to: entry.targetAddress,
-        subject: payload.subject,
-        body: payload.body,
-        userId,
-      });
-      const logEntry = await prisma.messagingAutoReplyLog.create({
-        data: {
-          userId,
-          senderEmail: entry.normalizedAddress,
-          replyType,
-          originalMessageId: entry.messageId,
-          originalUid: entry.uid,
-        },
-      });
-      recentLogMap.set(entry.normalizedAddress, {
-        replyType,
-        sentAt: logEntry.sentAt,
-      });
-      summary.replied += 1;
-    } catch (error) {
-      console.warn("Impossible d'envoyer une réponse automatique:", error);
-    }
-  }
-
-  await persistInboxSyncState({
-    userId,
-    highestUid: selection.highestUid,
-    hadReply: summary.replied > 0,
-    previousState: syncState ?? null,
-  });
-
-  return summary;
-}
-
 function selectAutoReplyCandidates(
   messages: MailboxListItem[],
   lastSeenUid: number,
@@ -2895,165 +2663,352 @@ function selectAutoReplyCandidates(
   };
 }
 
-async function persistInboxSyncState(options: {
-  userId: string;
-  highestUid: number;
-  hadReply: boolean;
-  previousState: MessagingInboxSyncState | null;
-}) {
-  const now = new Date();
-  const highest = options.highestUid > 0 ? options.highestUid : null;
-  const lastAutoReplyAt = options.hadReply
-    ? now
-    : options.previousState?.lastAutoReplyAt ?? null;
-  await prisma.messagingInboxSyncState.upsert({
-    where: { userId: options.userId },
-    create: {
-      userId: options.userId,
-      lastInboxAutoReplyUid: highest,
-      lastInboxSyncAt: now,
-      lastAutoReplyAt,
-    },
-    update: {
-      lastInboxAutoReplyUid: highest,
-      lastInboxSyncAt: now,
-      lastAutoReplyAt,
-    },
-  });
-}
-
+// Kept for jobs queued before the unified sweep existed: both legacy sweep job
+// types now run the single inbox automation pass.
 export async function runAutomatedReplySweepForUser(
   userId: string,
   options?: {
     bootstrapMode?: AutoReplyProcessMode;
     maxBootstrapWindow?: number;
   },
-): Promise<AutoReplyProcessResult> {
+): Promise<InboxAutomationSweepResult> {
+  return runInboxAutomationSweepForUser(userId, options);
+}
+
+async function readInboxAutomationLastUid(userId: string): Promise<number> {
+  const rows = await prisma.$queryRaw<
+    Array<{ lastInboxAutomationUid: number | null }>
+  >(
+    Prisma.sql`
+      SELECT "lastInboxAutomationUid"
+      FROM public."MessagingInboxSyncState"
+      WHERE "userId" = ${userId}
+      LIMIT 1
+    `,
+  );
+  const value = rows[0]?.lastInboxAutomationUid;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+// The legacy auto-reply cursor moves with the new one so a rollback to the
+// previous release does not answer mail that was already handled.
+async function persistInboxAutomationState(options: {
+  userId: string;
+  highestUid: number;
+}) {
+  const highest = options.highestUid > 0 ? options.highestUid : null;
+  await prisma.$executeRaw(
+    Prisma.sql`
+      INSERT INTO public."MessagingInboxSyncState" (
+        "userId",
+        "lastInboxAutomationUid",
+        "lastInboxAutoReplyUid",
+        "lastInboxSyncAt",
+        "createdAt",
+        "updatedAt"
+      )
+      VALUES (${options.userId}, ${highest}, ${highest}, NOW(), NOW(), NOW())
+      ON CONFLICT ("userId") DO UPDATE
+      SET
+        "lastInboxAutomationUid" = EXCLUDED."lastInboxAutomationUid",
+        "lastInboxAutoReplyUid" = EXCLUDED."lastInboxAutoReplyUid",
+        "lastInboxSyncAt" = NOW(),
+        "updatedAt" = NOW()
+    `,
+  );
+}
+
+async function countEnabledAutomationRules(userId: string): Promise<number> {
+  const rows = await prisma.$queryRaw<Array<{ count: number | bigint | string }>>(
+    Prisma.sql`
+      SELECT COUNT(*)::int AS "count"
+      FROM public."MessagingAutomationRule"
+      WHERE "userId" = ${userId} AND "enabled" = true
+    `,
+  );
+  return normalizeAttemptCount(rows[0]?.count ?? 0);
+}
+
+function buildInboxAutomationDedupeKey(params: {
+  userId: string;
+  uidValidity: number;
+  uid: number;
+}) {
+  return `${params.userId}:inbox:${params.uidValidity}:${params.uid}`;
+}
+
+async function processInboxAutomationQueueing(params: {
+  userId: string;
+  messages: MailboxListItem[];
+  uidValidity: number | null;
+  nextUid: number | null;
+  lastSeenUid: number;
+  active: boolean;
+  bootstrapMode: AutoReplyProcessMode;
+}): Promise<InboxAutomationQueueResult> {
+  const selection = selectAutoReplyCandidates(
+    params.messages,
+    params.lastSeenUid,
+    params.bootstrapMode,
+  );
+  let highestUid = selection.highestUid;
+  if (selection.bootstrapped && typeof params.nextUid === "number") {
+    // First pass ever: start after everything already in the inbox, even the
+    // part beyond this fetch window, so old mail never gets an answer.
+    highestUid = Math.max(highestUid, params.nextUid - 1);
+  }
+  const summary: InboxAutomationQueueResult = {
+    considered: 0,
+    queued: 0,
+    deduped: 0,
+    failed: 0,
+    lastSeenUid: highestUid,
+    bootstrapped: selection.bootstrapped,
+    active: params.active,
+  };
+
+  // Nothing switched on right now (for example a vacation that starts next
+  // week): keep the cursor current so nothing older is answered later.
+  const candidates = params.active ? selection.candidates : [];
+  summary.considered = candidates.length;
+
+  if (candidates.length) {
+    const uidValidity = params.uidValidity;
+    if (
+      typeof uidValidity !== "number" ||
+      !Number.isInteger(uidValidity) ||
+      uidValidity <= 0
+    ) {
+      console.warn("[messaging-automation] UIDVALIDITY manquant; automatisations ignorées", {
+        userId: params.userId,
+      });
+      summary.failed = candidates.length;
+      return summary;
+    }
+    for (const message of candidates) {
+      try {
+        const payload = {
+          userId: params.userId,
+          mailbox: "inbox",
+          uidValidity,
+          uid: message.uid,
+        } satisfies InboxAutomationMessageJobPayload;
+        const queued = await enqueueJob({
+          type: INBOX_AUTOMATION_MESSAGE_JOB_TYPE,
+          payload,
+          dedupeKey: buildInboxAutomationDedupeKey(payload),
+          priority: INBOX_AUTOMATION_JOB_PRIORITY,
+          maxAttempts: INBOX_AUTOMATION_MAX_ATTEMPTS,
+          retryBackoffMs: INBOX_AUTOMATION_RETRY_BACKOFF_MS,
+        });
+        if (queued.deduped) {
+          summary.deduped += 1;
+        } else {
+          summary.queued += 1;
+        }
+      } catch (error) {
+        summary.failed += 1;
+        console.warn("[messaging-automation] mise en file impossible", {
+          userId: params.userId,
+          uid: message.uid,
+          error,
+        });
+      }
+    }
+  }
+
+  // Never move past a message that could not be queued: the next pass retries
+  // it (queued ones are deduplicated by their per-message key).
+  if (summary.failed === 0) {
+    await persistInboxAutomationState({
+      userId: params.userId,
+      highestUid,
+    });
+  }
+  return summary;
+}
+
+// One pass over the new inbox messages for every automation of a user: spam
+// filtering once, then the global auto-forward queue and the per-message
+// automation queue (rules + standard/vacation reply), each with its own cursor.
+export async function runInboxAutomationSweepForUser(
+  userId: string,
+  options?: {
+    bootstrapMode?: AutoReplyProcessMode;
+    maxBootstrapWindow?: number;
+  },
+): Promise<InboxAutomationSweepResult> {
+  const empty: InboxAutomationSweepResult = {
+    scanned: 0,
+    forward: null,
+    automation: null,
+  };
   const credentials = await getMessagingCredentials(userId);
-  if (!credentials.imap) {
-    return {
-      scanned: 0,
-      considered: 0,
-      replied: 0,
-      lastSeenUid: 0,
-      bootstrapped: false,
-    } satisfies AutoReplyProcessResult;
+  if (!credentials.imap || !credentials.smtp) {
+    return empty;
   }
 
-  const mailbox: Mailbox = "inbox";
+  const forwardActive = isAutoForwardFeatureEnabled(credentials);
+  const enabledRules = await countEnabledAutomationRules(userId);
+  const automationActive =
+    enabledRules > 0 || isAutoReplyFeatureEnabled(credentials);
+  // A scheduled vacation keeps its cursor current until the first day.
+  const trackAutomationCursor = automationActive || credentials.vacation.enabled;
+  if (!forwardActive && !trackAutomationCursor) {
+    return empty;
+  }
+
+  const bootstrapMode = options?.bootstrapMode ?? "skip";
+  const maxBootstrapWindow =
+    options?.maxBootstrapWindow ?? AUTO_REPLY_BOOTSTRAP_LOOKBACK;
   const spamFilteringEnabled = credentials.spamFilterEnabled !== false;
-  const autoReplyFeatureEnabled = isAutoReplyFeatureEnabled(credentials);
-  if (!autoReplyFeatureEnabled) {
-    return {
-      scanned: 0,
-      considered: 0,
-      replied: 0,
-      lastSeenUid: 0,
-      bootstrapped: false,
-    } satisfies AutoReplyProcessResult;
-  }
+  const imap = credentials.imap;
 
-  return withImapClient(credentials.imap, async (client) => {
-    const opened = await openMailbox(client, mailbox, true, {
-      cacheKey: getMailboxCacheKey(credentials.imap!, mailbox),
+  return withImapClient(imap, async (client) => {
+    const opened = await openMailbox(client, "inbox", true, {
+      cacheKey: getMailboxCacheKey(imap, "inbox"),
     });
 
     try {
-      const syncState = await prisma.messagingInboxSyncState.findUnique({
-        where: { userId },
-      });
-      const lastSeenUid = syncState?.lastInboxAutoReplyUid ?? 0;
-      const nextUid = opened.info.uidNext ?? null;
-      const startUid = computeAutoReplyStartUid({
-        lastSeenUid,
-        nextUid,
-        maxBootstrapWindow: options?.maxBootstrapWindow ?? AUTO_REPLY_BOOTSTRAP_LOOKBACK,
-      });
+      const nextUid = normalizeImapCounterValue(opened.info.uidNext) ?? null;
+      const uidValidity = normalizeImapCounterValue(opened.info.uidValidity);
+      const forwardCursor = forwardActive
+        ? await readInboxAutoForwardLastUid(userId)
+        : 0;
+      const automationCursor = trackAutomationCursor
+        ? await readInboxAutomationLastUid(userId)
+        : 0;
 
-      let fetchedMessages: MailboxListItem[] = [];
-      let prefetchedMessages: Map<number, PrefetchedRawMessage> | null = null;
+      const activeCursors = [
+        ...(forwardActive ? [forwardCursor] : []),
+        ...(trackAutomationCursor ? [automationCursor] : []),
+      ];
+      const startUid = Math.min(
+        ...activeCursors.map((cursor) =>
+          computeAutoReplyStartUid({
+            lastSeenUid: cursor,
+            nextUid,
+            maxBootstrapWindow,
+          }),
+        ),
+      );
+      // Cap the fetch only when every cursor is new: otherwise the oldest
+      // cursor needs every message after it.
+      const fetchLimit = activeCursors.every((cursor) => cursor === 0)
+        ? AUTO_REPLY_FETCH_LIMIT
+        : 0;
       const shouldFetch =
-        nextUid === null ||
-        startUid < (typeof nextUid === "number" ? Math.max(1, nextUid) : 1);
+        nextUid === null || startUid < Math.max(1, nextUid);
 
+      let messages: MailboxListItem[] = [];
       if (shouldFetch) {
-        const range = { uid: `${startUid}:*` };
-        for await (const message of client.fetch(range, {
-          envelope: true,
-          internalDate: true,
-          flags: true,
-          bodyStructure: true,
-        })) {
-          fetchedMessages.push(
-            createMailboxListItem(
-              message as unknown as Parameters<
-                typeof createMailboxListItem
-              >[0],
-            ),
+        for await (const message of client.fetch(
+          { uid: `${startUid}:*` },
+          {
+            envelope: true,
+            internalDate: true,
+            flags: true,
+            bodyStructure: true,
+          },
+        )) {
+          const item = createMailboxListItem(
+            message as unknown as Parameters<typeof createMailboxListItem>[0],
           );
-          if (
-            lastSeenUid === 0 &&
-            AUTO_REPLY_FETCH_LIMIT > 0 &&
-            fetchedMessages.length >= AUTO_REPLY_FETCH_LIMIT
-          ) {
+          // "N:*" always returns the newest message, even below N.
+          if (item.uid < startUid) {
+            continue;
+          }
+          messages.push(item);
+          if (fetchLimit > 0 && messages.length >= fetchLimit) {
             break;
           }
         }
 
-        fetchedMessages.sort(
+        messages.sort(
           (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
         );
 
-        if (mailbox === "inbox" && fetchedMessages.length) {
+        if (spamFilteringEnabled && messages.length) {
+          let prefetched: Map<number, PrefetchedRawMessage> | null = null;
           try {
-            prefetchedMessages = await fetchRawMessages(
+            prefetched = await fetchRawMessages(
               client,
-              fetchedMessages.map((item) => item.uid),
+              messages.map((item) => item.uid),
             );
           } catch (error) {
-            console.warn("Impossible de précharger les messages IMAP:", error);
+            console.warn("[messaging-automation] préchargement IMAP impossible", {
+              userId,
+              error,
+            });
           }
-        }
-
-        if (mailbox === "inbox" && spamFilteringEnabled && fetchedMessages.length) {
-          const filteredMessages: MailboxListItem[] = [];
-          for (const entry of fetchedMessages) {
+          const kept: MailboxListItem[] = [];
+          for (const entry of messages) {
             try {
               const analysis = await analyzeAndHandleSpam({
                 userId,
                 client,
-                mailbox,
+                mailbox: "inbox",
                 uid: entry.uid,
                 spamFilteringEnabled,
-                prefetched: prefetchedMessages?.get(entry.uid),
+                prefetched: prefetched?.get(entry.uid),
               });
               if (!analysis.movedToSpam) {
-                filteredMessages.push(entry);
+                kept.push(entry);
               }
             } catch (error) {
-              console.warn("Analyse de spam impossible:", error);
-              filteredMessages.push(entry);
+              console.warn("[messaging-automation] analyse spam impossible", {
+                userId,
+                uid: entry.uid,
+                error,
+              });
+              kept.push(entry);
             }
           }
-          fetchedMessages = filteredMessages;
+          messages = kept;
         }
       }
 
-      return await processAutoReplies({
-        userId,
-        client,
-        credentials,
-        messages: fetchedMessages,
-        prefetchedMessages,
-        options: {
-          bootstrapMode: options?.bootstrapMode ?? "skip",
-          existingState: syncState ?? null,
-        },
-      });
+      const result: InboxAutomationSweepResult = {
+        scanned: messages.length,
+        forward: null,
+        automation: null,
+      };
+      if (forwardActive) {
+        result.forward = await processAutoForwardQueueing({
+          userId,
+          credentials,
+          messages,
+          uidValidity,
+          bootstrapMode,
+        });
+      }
+      if (trackAutomationCursor) {
+        result.automation = await processInboxAutomationQueueing({
+          userId,
+          messages,
+          uidValidity,
+          nextUid,
+          lastSeenUid: automationCursor,
+          active: automationActive,
+          bootstrapMode,
+        });
+      }
+      return result;
     } finally {
       opened.release();
     }
   });
+}
+
+// Called when a reply automation is switched on after a quiet period: start
+// from the current inbox so mail received while it was off is not answered.
+export async function resetInboxAutomationCursor(userId: string): Promise<void> {
+  const credentials = await getMessagingCredentials(userId);
+  if (!credentials.imap) {
+    return;
+  }
+  const highestUid = await readCurrentInboxHighestUid(credentials);
+  await persistInboxAutomationState({ userId, highestUid });
 }
 
 function computeAutoReplyStartUid(options: {
@@ -3211,7 +3166,10 @@ function buildForwardedMessageText(metadata: IncomingMessageMetadata): string {
   return `${headerLines.join("\n")}\n\n${originalText}`;
 }
 
-function buildForwardedMessageHtml(metadata: IncomingMessageMetadata): string {
+function buildForwardedMessageHtml(
+  metadata: IncomingMessageMetadata,
+  introText = "Message transféré automatiquement depuis Messagerie.",
+): string {
   const parsed = metadata.parsed;
   const headerRows = [
     ["De", formatParsedAddressText(parsed.from) ?? metadata.fromAddress ?? "Inconnu"],
@@ -3237,7 +3195,7 @@ function buildForwardedMessageHtml(metadata: IncomingMessageMetadata): string {
       )}</pre>`;
 
   return `<div>
-    <p style="margin:0 0 16px 0;font-size:14px;line-height:1.6;">Message transféré automatiquement depuis Messagerie.</p>
+    <p style="margin:0 0 16px 0;font-size:14px;line-height:1.6;">${escapeHtml(introText)}</p>
     <div style="margin:0 0 16px 0;padding:12px;border-left:3px solid #cbd5e1;background:#f8fafc;">
       ${headerHtml}
     </div>
@@ -3613,128 +3571,15 @@ async function processAutoForwardQueueing(params: {
   return summary;
 }
 
+// Legacy sweep job type: see runAutomatedReplySweepForUser.
 export async function runAutoForwardSweepForUser(
   userId: string,
   options?: {
     bootstrapMode?: AutoReplyProcessMode;
     maxBootstrapWindow?: number;
   },
-): Promise<AutoForwardProcessResult> {
-  const credentials = await getMessagingCredentials(userId);
-  if (!credentials.imap || !isAutoForwardFeatureEnabled(credentials)) {
-    return {
-      scanned: 0,
-      considered: 0,
-      queued: 0,
-      deduped: 0,
-      failed: 0,
-      lastSeenUid: 0,
-      bootstrapped: false,
-    };
-  }
-
-  const mailbox: Mailbox = "inbox";
-  const spamFilteringEnabled = credentials.spamFilterEnabled !== false;
-  return withImapClient(credentials.imap, async (client) => {
-    const opened = await openMailbox(client, mailbox, true, {
-      cacheKey: getMailboxCacheKey(credentials.imap!, mailbox),
-    });
-
-    try {
-      const lastSeenUid = await readInboxAutoForwardLastUid(userId);
-      const nextUid = opened.info.uidNext ?? null;
-      const startUid = computeAutoReplyStartUid({
-        lastSeenUid,
-        nextUid,
-        maxBootstrapWindow:
-          options?.maxBootstrapWindow ?? AUTO_FORWARD_BOOTSTRAP_LOOKBACK,
-      });
-      const shouldFetch =
-        nextUid === null ||
-        startUid < (typeof nextUid === "number" ? Math.max(1, nextUid) : 1);
-      let fetchedMessages: MailboxListItem[] = [];
-      let prefetchedMessages: Map<number, PrefetchedRawMessage> | null = null;
-
-      if (shouldFetch) {
-        for await (const message of client.fetch(
-          { uid: `${startUid}:*` },
-          {
-            envelope: true,
-            internalDate: true,
-            flags: true,
-            bodyStructure: true,
-          },
-        )) {
-          fetchedMessages.push(
-            createMailboxListItem(
-              message as unknown as Parameters<
-                typeof createMailboxListItem
-              >[0],
-            ),
-          );
-          if (
-            lastSeenUid === 0 &&
-            AUTO_FORWARD_FETCH_LIMIT > 0 &&
-            fetchedMessages.length >= AUTO_FORWARD_FETCH_LIMIT
-          ) {
-            break;
-          }
-        }
-
-        fetchedMessages.sort(
-          (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
-        );
-
-        if (spamFilteringEnabled && fetchedMessages.length) {
-          try {
-            prefetchedMessages = await fetchRawMessages(
-              client,
-              fetchedMessages.map((item) => item.uid),
-            );
-          } catch (error) {
-            console.warn("[messaging-auto-forward] préchargement IMAP impossible", {
-              userId,
-              error,
-            });
-          }
-          const filteredMessages: MailboxListItem[] = [];
-          for (const entry of fetchedMessages) {
-            try {
-              const analysis = await analyzeAndHandleSpam({
-                userId,
-                client,
-                mailbox,
-                uid: entry.uid,
-                spamFilteringEnabled,
-                prefetched: prefetchedMessages?.get(entry.uid),
-              });
-              if (!analysis.movedToSpam) {
-                filteredMessages.push(entry);
-              }
-            } catch (error) {
-              console.warn("[messaging-auto-forward] analyse spam impossible", {
-                userId,
-                uid: entry.uid,
-                error,
-              });
-              filteredMessages.push(entry);
-            }
-          }
-          fetchedMessages = filteredMessages;
-        }
-      }
-
-      return processAutoForwardQueueing({
-        userId,
-        credentials,
-        messages: fetchedMessages,
-        uidValidity: normalizeImapCounterValue(opened.info.uidValidity),
-        bootstrapMode: options?.bootstrapMode ?? "skip",
-      });
-    } finally {
-      opened.release();
-    }
-  });
+): Promise<InboxAutomationSweepResult> {
+  return runInboxAutomationSweepForUser(userId, options);
 }
 
 export async function forwardInboxMessageForUser(
@@ -3874,7 +3719,8 @@ export async function forwardInboxMessageForUser(
           rawSource,
           targetRecipients,
           sentRecipients,
-          logId: claim.id,
+          onRecipientSent: (recipients) =>
+            updateAutoForwardSentRecipients(claim.id, recipients),
         });
         await markAutoForwardLogSent(claim.id, Array.from(sentRecipients));
       } catch (error) {
@@ -3901,7 +3747,10 @@ async function sendAutoForwardedMessage(options: {
   rawSource: Buffer;
   targetRecipients: string[];
   sentRecipients: Set<string>;
-  logId: string;
+  // Persists progress after each accepted recipient, so a retry only sends
+  // to the recipients still missing.
+  onRecipientSent: (sentRecipients: string[]) => Promise<void>;
+  introText?: string;
 }) {
   const smtp = options.credentials.smtp;
   if (!smtp) {
@@ -3918,7 +3767,7 @@ async function sendAutoForwardedMessage(options: {
     : fromAddress;
   const subject = buildAutoForwardSubject(options.metadata.subject);
   const text = buildForwardedMessageText(options.metadata);
-  const html = wrapEmailHtml(buildForwardedMessageHtml(options.metadata), {
+  const html = wrapEmailHtml(buildForwardedMessageHtml(options.metadata, options.introText), {
     senderName: options.credentials.senderName,
     senderLogoUrl: options.credentials.senderLogoUrl,
     fromEmail: fromAddress,
@@ -3973,10 +3822,7 @@ async function sendAutoForwardedMessage(options: {
       throw new Error(`Transfert refusé par le SMTP pour ${recipient}.`);
     }
     options.sentRecipients.add(recipient);
-    await updateAutoForwardSentRecipients(
-      options.logId,
-      Array.from(options.sentRecipients),
-    );
+    await options.onRecipientSent(Array.from(options.sentRecipients));
   }
 }
 
@@ -4619,6 +4465,28 @@ export async function fetchRecentMailboxEmails(params: {
   }
 }
 
+// Runs after the response is sent when called inside a request (server
+// action, route handler), otherwise in the background. Whether anything is
+// enabled is checked by the sweep itself.
+function triggerInboxAutomationsSoon(userId: string) {
+  const run = async () => {
+    try {
+      const { runInboxAutomationsNow } = await import("@/server/messaging-jobs");
+      await runInboxAutomationsNow({ userId });
+    } catch (error) {
+      console.warn("[messaging-automation] exécution immédiate impossible", {
+        userId,
+        error,
+      });
+    }
+  };
+  try {
+    after(run);
+  } catch {
+    void run();
+  }
+}
+
 export async function fetchMailboxUpdates(params: {
   mailbox: Mailbox;
   sinceUid: number;
@@ -4636,8 +4504,6 @@ export async function fetchMailboxUpdates(params: {
   }
 
   const spamFilteringEnabled = credentials.spamFilterEnabled !== false;
-  const autoReplyFeatureEnabled = isAutoReplyFeatureEnabled(credentials);
-  const autoForwardFeatureEnabled = isAutoForwardFeatureEnabled(credentials);
 
   if (params.sinceUid <= 0) {
     return {
@@ -4654,7 +4520,6 @@ export async function fetchMailboxUpdates(params: {
     try {
       const totalMessages = opened.info.exists ?? null;
       const nextUid = opened.info.uidNext ?? null;
-      const uidValidity = normalizeImapCounterValue(opened.info.uidValidity);
       if (nextUid !== null && params.sinceUid >= nextUid - 1) {
         return {
           totalMessages,
@@ -4695,7 +4560,7 @@ export async function fetchMailboxUpdates(params: {
       const shouldPrefetchRawMessages =
         params.mailbox === "inbox" &&
         items.length > 0 &&
-        (spamFilteringEnabled || autoReplyFeatureEnabled);
+        spamFilteringEnabled;
       if (shouldPrefetchRawMessages) {
         try {
           prefetchedMessages = await fetchRawMessages(
@@ -4728,39 +4593,11 @@ export async function fetchMailboxUpdates(params: {
           ? Math.max(0, totalMessages - newlyMovedCount)
           : totalMessages;
 
-      if (
-        params.mailbox === "inbox" &&
-        filteredItems.length &&
-        autoForwardFeatureEnabled
-      ) {
-        try {
-          await processAutoForwardQueueing({
-            userId,
-            credentials,
-            messages: filteredItems,
-            uidValidity,
-          });
-        } catch (error) {
-          console.warn("[messaging-auto-forward] mise en file impossible:", error);
-        }
-      }
-
-      if (
-        params.mailbox === "inbox" &&
-        filteredItems.length &&
-        autoReplyFeatureEnabled
-      ) {
-        try {
-          await processAutoReplies({
-            userId,
-            client,
-            credentials,
-            messages: filteredItems,
-            prefetchedMessages,
-          });
-        } catch (error) {
-          console.warn("Impossible d'envoyer les réponses automatiques:", error);
-        }
+      // New inbox mail while the app is open: run the automations now instead
+      // of waiting for the next cron tick. The sweep keeps its own cursors, so
+      // mail already on screen when the page loaded is not skipped.
+      if (params.mailbox === "inbox" && items.length) {
+        triggerInboxAutomationsSoon(userId);
       }
 
       const enrichedItems = await enrichMailboxListItemsWithTracking(
@@ -5073,6 +4910,10 @@ async function sendAutomatedReplyEmail(options: {
   to: string;
   subject: string;
   body: string;
+  // Already-HTML content (a saved response in HTML format); `body` is then
+  // its plain-text version.
+  bodyHtml?: string | null;
+  inReplyTo?: string | null;
   userId: string;
 }): Promise<void> {
   const fromAddress = options.smtp.fromEmail ?? options.smtp.user;
@@ -5090,17 +4931,27 @@ async function sendAutomatedReplyEmail(options: {
     ? { name: senderName, address: fromAddress }
     : fromAddress;
 
-  const htmlContent = wrapEmailHtml(convertPlainTextToHtml(options.body), {
-    senderName: options.senderName,
-    senderLogoUrl: options.senderLogoUrl,
-    fromEmail: fromAddress,
-  });
+  const htmlContent = wrapEmailHtml(
+    options.bodyHtml?.trim()
+      ? options.bodyHtml
+      : convertPlainTextToHtml(options.body),
+    {
+      senderName: options.senderName,
+      senderLogoUrl: options.senderLogoUrl,
+      fromEmail: fromAddress,
+    },
+  );
 
-  const headers = {
+  const headers: Record<string, string> = {
     "Auto-Submitted": "auto-replied",
     Precedence: "bulk",
     "X-Auto-Response-Suppress": "All",
-  } satisfies Record<string, string>;
+  };
+  const inReplyTo = options.inReplyTo?.trim();
+  if (inReplyTo && /^<[^<>\s]+>$/.test(inReplyTo)) {
+    headers["In-Reply-To"] = inReplyTo;
+    headers.References = inReplyTo;
+  }
 
   await options.transporter.sendMail({
     from: fromField,
@@ -5429,9 +5280,103 @@ export async function testSmtpConnection(
   }
 }
 
+export type InboxAutomationMessage = {
+  metadata: IncomingMessageMetadata;
+  rawSource: Buffer;
+  receivedAt: Date | null;
+};
+
+// Reads one inbox message for the automation job, or null when it is gone or
+// the mailbox was rebuilt (UIDVALIDITY changed: the UID now names another
+// message, so acting on it would be wrong).
+export async function fetchInboxMessageForAutomation(params: {
+  credentials: MessagingCredentials;
+  uidValidity: number;
+  uid: number;
+}): Promise<InboxAutomationMessage | null> {
+  const imap = params.credentials.imap;
+  if (!imap) {
+    throw new Error("IMAP non configuré pour les automatisations.");
+  }
+  return withImapClient(imap, async (client) => {
+    const opened = await openMailbox(client, "inbox", true, {
+      cacheKey: getMailboxCacheKey(imap, "inbox"),
+    });
+    try {
+      const currentUidValidity = normalizeImapCounterValue(
+        opened.info.uidValidity,
+      );
+      if (currentUidValidity !== params.uidValidity) {
+        return null;
+      }
+      const fetched = await client.fetchOne(
+        params.uid,
+        { envelope: true, source: true, internalDate: true },
+        { uid: true },
+      );
+      if (
+        !fetched ||
+        typeof fetched !== "object" ||
+        !("source" in fetched) ||
+        !fetched.source
+      ) {
+        return null;
+      }
+      const source = fetched.source as Buffer | Uint8Array | string;
+      const metadata = await loadIncomingMessageMetadata(client, params.uid, {
+        uid: params.uid,
+        envelope:
+          "envelope" in fetched
+            ? (fetched.envelope as MessageEnvelopeObject | null)
+            : null,
+        source,
+        internalDate: null,
+      });
+      if (!metadata) {
+        return null;
+      }
+      const internalDate =
+        "internalDate" in fetched ? fetched.internalDate : null;
+      const receivedAt =
+        internalDate instanceof Date
+          ? internalDate
+          : typeof internalDate === "string"
+            ? new Date(internalDate)
+            : null;
+      return {
+        metadata,
+        rawSource: normalizeRawMessageSource(source),
+        receivedAt:
+          receivedAt && !Number.isNaN(receivedAt.getTime()) ? receivedAt : null,
+      };
+    } finally {
+      opened.release();
+    }
+  });
+}
+
+// Shared with src/server/messaging-automations.ts (rules and auto-replies), so
+// both paths keep one implementation of loop detection, sending and headers.
+export const automationInternals = {
+  normalizeEmailAddress,
+  shouldSkipAutoResponse,
+  hasAutoForwardLoopHeader,
+  createSmtpTransport,
+  sendAutomatedReplyEmail,
+  sendAutoForwardedMessage,
+  isAutoReplyFeatureEnabled,
+  isVacationModeActive,
+  formatVacationReturnDate,
+  htmlToPlainText,
+  truncateLogError,
+  normalizeAttemptCount,
+  AUTO_REPLY_COOLDOWN_MS,
+};
+
 export const __testables = {
   selectAutoReplyCandidates,
   computeAutoReplyStartUid,
+  processInboxAutomationQueueing,
   normalizeAttachmentContentType,
   detectAttachmentMimeType,
   readAttachmentContent,

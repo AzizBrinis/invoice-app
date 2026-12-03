@@ -20,6 +20,11 @@ function assertLegacyWorkerFlagDisabled() {
 assertLegacyWorkerFlagDisabled();
 
 const DISPATCH_BATCH_SIZE = 10;
+// Due e-mails read per tick, so ones waiting for a retry never hide others.
+const DISPATCH_SCAN_SIZE = 50;
+// Retries only for failures where the SMTP server accepted nothing.
+const SCHEDULED_EMAIL_MAX_RETRIES = 3;
+const SCHEDULED_EMAIL_RETRY_DELAYS_MS = [2, 10, 30].map((minutes) => minutes * 60 * 1000);
 // The cron invocation can run for up to five minutes.
 const STALE_SENDING_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_SCHEDULED_EMAIL_HISTORY_RETENTION_DAYS = 30;
@@ -172,6 +177,14 @@ export async function rescheduleScheduledEmail(options: {
       "Impossible de replanifier cet e-mail. Vérifiez son statut.",
     );
   }
+  // A new time from the user starts a fresh set of automatic retries.
+  await prisma.$executeRaw(
+    Prisma.sql`
+      UPDATE public."MessagingScheduledEmail"
+      SET "attempts" = 0, "nextAttemptAt" = NULL
+      WHERE "id" = ${options.id} AND "userId" = ${resolvedUserId}
+    `,
+  );
 }
 
 export async function cancelScheduledEmail(options: {
@@ -294,17 +307,23 @@ async function maintainScheduledEmailHistory(now: Date = new Date()) {
 
 async function dispatchDueScheduledEmails(): Promise<void> {
   const now = new Date();
-  const dueEmails = await prisma.messagingScheduledEmail.findMany({
+  const candidates = await prisma.messagingScheduledEmail.findMany({
     where: {
       status: MessagingScheduledStatus.PENDING,
       sendAt: { lte: now },
     },
     orderBy: { sendAt: "asc" },
-    take: DISPATCH_BATCH_SIZE,
+    take: DISPATCH_SCAN_SIZE,
     include: {
       attachments: true,
     },
   });
+  const dueEmails = candidates
+    .filter((email) => {
+      const nextAttemptAt = readRetryState(email).nextAttemptAt;
+      return !nextAttemptAt || nextAttemptAt.getTime() <= now.getTime();
+    })
+    .slice(0, DISPATCH_BATCH_SIZE);
 
   const credentialCache = new Map<string, MessagingCredentials>();
 
@@ -345,12 +364,48 @@ async function dispatchDueScheduledEmails(): Promise<void> {
         credentials: cachedCredentials,
       });
     } catch (error) {
+      const reason =
+        error instanceof Error ? truncateMessage(error.message) : "Erreur inconnue.";
+      const { attempts } = readRetryState(scheduled);
+      const recipientCount =
+        toStringArray(scheduled.to).length +
+        toStringArray(scheduled.cc).length +
+        toStringArray(scheduled.bcc).length;
+      if (
+        attempts < SCHEDULED_EMAIL_MAX_RETRIES &&
+        recipientCount === 1 &&
+        isRetryableBeforeDelivery(error)
+      ) {
+        const delay =
+          SCHEDULED_EMAIL_RETRY_DELAYS_MS[attempts] ??
+          SCHEDULED_EMAIL_RETRY_DELAYS_MS.at(-1)!;
+        const nextAttemptAt = new Date(Date.now() + delay);
+        await prisma.$executeRaw(
+          Prisma.sql`
+            UPDATE public."MessagingScheduledEmail"
+            SET
+              "status" = 'PENDING',
+              "attempts" = "attempts" + 1,
+              "nextAttemptAt" = ${nextAttemptAt},
+              "failureReason" = ${truncateMessage(
+                `Nouvel essai automatique (${attempts + 1}/${SCHEDULED_EMAIL_MAX_RETRIES}) : ${reason}`,
+              )},
+              "updatedAt" = NOW()
+            WHERE "id" = ${scheduled.id} AND "status" = 'SENDING'
+          `,
+        );
+        console.warn("E-mail planifié: nouvel essai programmé", {
+          id: scheduled.id,
+          nextAttemptAt: nextAttemptAt.toISOString(),
+          error,
+        });
+        continue;
+      }
       await prisma.messagingScheduledEmail.update({
         where: { id: scheduled.id },
         data: {
           status: MessagingScheduledStatus.FAILED,
-          failureReason:
-            error instanceof Error ? truncateMessage(error.message) : "Erreur inconnue.",
+          failureReason: reason,
         },
       });
       console.warn(
@@ -382,6 +437,96 @@ async function getCachedMessagingCredentials(
   const credentials = await getMessagingCredentials(userId);
   cache.set(userId, credentials);
   return credentials;
+}
+
+function readRetryState(record: object): {
+  attempts: number;
+  nextAttemptAt: Date | null;
+} {
+  const raw = record as { attempts?: unknown; nextAttemptAt?: unknown };
+  const attempts =
+    typeof raw.attempts === "number" && Number.isFinite(raw.attempts)
+      ? raw.attempts
+      : 0;
+  const next =
+    raw.nextAttemptAt instanceof Date
+      ? raw.nextAttemptAt
+      : typeof raw.nextAttemptAt === "string"
+        ? new Date(raw.nextAttemptAt)
+        : null;
+  return {
+    attempts,
+    nextAttemptAt: next && !Number.isNaN(next.getTime()) ? next : null,
+  };
+}
+
+// nodemailer (10.x) marks every timeout ETIMEDOUT and tells them apart with
+// `timeoutType`; these happen before the server could accept anything.
+const PRE_DELIVERY_TIMEOUTS = new Set([
+  "CONNECT_TIMEOUT",
+  "GREETING_TIMEOUT",
+  "UPGRADE_TIMEOUT",
+]);
+// System errors (kept by nodemailer as `originalCode`) of a connection that
+// was never established.
+const UNREACHABLE_SERVER_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+
+// True only when the SMTP server cannot have accepted the message: it could
+// not be reached, or it answered with a temporary 4xx refusal. A socket
+// timeout or a connection closed during the transfer is NOT retried: the
+// server may have delivered it, and a duplicate is worse than a failure the
+// user can see.
+function isRetryableBeforeDelivery(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current; depth += 1) {
+    if (typeof current !== "object") {
+      return false;
+    }
+    const candidate = current as {
+      code?: unknown;
+      originalCode?: unknown;
+      timeoutType?: unknown;
+      responseCode?: unknown;
+      cause?: unknown;
+    };
+    if (
+      typeof candidate.responseCode === "number" &&
+      candidate.responseCode >= 400 &&
+      candidate.responseCode < 500
+    ) {
+      return true;
+    }
+    if (candidate.code === "EDNS") {
+      return true;
+    }
+    if (
+      candidate.code === "ETIMEDOUT" &&
+      typeof candidate.timeoutType === "string" &&
+      PRE_DELIVERY_TIMEOUTS.has(candidate.timeoutType)
+    ) {
+      return true;
+    }
+    if (
+      typeof candidate.originalCode === "string" &&
+      UNREACHABLE_SERVER_CODES.has(candidate.originalCode)
+    ) {
+      return true;
+    }
+    if (
+      typeof candidate.code === "string" ||
+      typeof candidate.responseCode === "number"
+    ) {
+      return false;
+    }
+    current = candidate.cause;
+  }
+  return false;
 }
 
 function truncateMessage(value: string, length = 300): string {

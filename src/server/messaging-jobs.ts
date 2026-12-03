@@ -9,10 +9,12 @@ import { Prisma } from "@/lib/db/prisma-server";
 import { runScheduledEmailDispatchCycle } from "@/server/messaging-scheduled";
 import {
   AUTO_FORWARD_INBOX_MESSAGE_JOB_TYPE,
+  INBOX_AUTOMATION_MESSAGE_JOB_TYPE,
+  INBOX_AUTOMATION_SWEEP_JOB_TYPE,
   forwardInboxMessageForUser,
-  runAutoForwardSweepForUser,
-  runAutomatedReplySweepForUser,
+  runInboxAutomationSweepForUser,
 } from "@/server/messaging";
+import { processInboxMessageAutomation } from "@/server/messaging-automations";
 import {
   DOCUMENT_EMAIL_JOB_TYPES,
   documentEmailJobHandlers,
@@ -30,6 +32,8 @@ import {
 import { isMessagingLocalSyncServerEnabled } from "@/server/messaging-local-sync-ops";
 
 const DISPATCH_JOB_TYPE = "messaging.dispatchScheduledEmails";
+// Legacy sweep types: no longer scheduled, still handled for jobs queued
+// before the unified inbox automation sweep.
 const AUTO_REPLY_JOB_TYPE = "messaging.syncInboxAutoReplies";
 const AUTO_FORWARD_SWEEP_JOB_TYPE = "messaging.syncInboxAutoForwards";
 export const LOCAL_SYNC_BOOTSTRAP_JOB_TYPE =
@@ -42,10 +46,13 @@ export const LOCAL_SYNC_MANUAL_MAILBOX_JOB_TYPE =
 export const LOCAL_SYNC_PURGE_JOB_TYPE = "messaging.localSyncPurge";
 
 const SCHEDULED_EMAIL_INTERVAL_MS = 60 * 1000;
-const AUTO_REPLY_INTERVAL_MS = 60 * 1000;
-const AUTO_FORWARD_INTERVAL_MS = 60 * 1000;
-const AUTO_REPLY_RETRY_BACKOFF_MS = 2 * 60 * 1000;
-const AUTO_FORWARD_RETRY_BACKOFF_MS = 2 * 60 * 1000;
+const INBOX_AUTOMATION_INTERVAL_MS = 60 * 1000;
+const INBOX_AUTOMATION_RETRY_BACKOFF_MS = 2 * 60 * 1000;
+const INBOX_AUTOMATION_SWEEP_PRIORITY = 55;
+// While the app is open, new mail triggers a sweep at most this often.
+const INBOX_AUTOMATION_IMMEDIATE_WINDOW_MS = 20 * 1000;
+const INBOX_AUTOMATION_IMMEDIATE_PRIORITY = 65;
+const INBOX_AUTOMATION_IMMEDIATE_MAX_JOBS = 20;
 const LOCAL_SYNC_BOOTSTRAP_INTERVAL_MS = 60 * 1000;
 const LOCAL_SYNC_DELTA_INTERVAL_MS = 3 * 60 * 1000;
 const LOCAL_SYNC_RECONCILE_INTERVAL_MS = 30 * 60 * 1000;
@@ -66,11 +73,16 @@ const LOCAL_SYNC_JOB_TYPES = [
   LOCAL_SYNC_MANUAL_MAILBOX_JOB_TYPE,
   LOCAL_SYNC_PURGE_JOB_TYPE,
 ] as const;
-const EMAIL_CRON_JOB_TYPES = [
-  DISPATCH_JOB_TYPE,
+const INBOX_AUTOMATION_JOB_TYPES = [
+  INBOX_AUTOMATION_SWEEP_JOB_TYPE,
+  INBOX_AUTOMATION_MESSAGE_JOB_TYPE,
+  AUTO_FORWARD_INBOX_MESSAGE_JOB_TYPE,
   AUTO_REPLY_JOB_TYPE,
   AUTO_FORWARD_SWEEP_JOB_TYPE,
-  AUTO_FORWARD_INBOX_MESSAGE_JOB_TYPE,
+] as const;
+const EMAIL_CRON_JOB_TYPES = [
+  DISPATCH_JOB_TYPE,
+  ...INBOX_AUTOMATION_JOB_TYPES,
   ...DOCUMENT_EMAIL_JOB_TYPES,
 ] as const;
 export const DEFAULT_MESSAGING_CRON_SCOPE = "email";
@@ -90,12 +102,21 @@ type MessagingAutoForwardJobPayload = {
   uid: number;
 };
 
-type MessagingJobAutoReplyCandidate = {
+type MessagingInboxAutomationCandidate = {
   userId: string;
   autoReplyEnabled: boolean;
   vacationModeEnabled: boolean;
   vacationStartDate: Date | null;
   vacationEndDate: Date | null;
+  autoForwardActive: boolean;
+  hasRules: boolean;
+};
+
+type MessagingInboxAutomationJobPayload = {
+  userId: string;
+  mailbox: "inbox";
+  uidValidity: number;
+  uid: number;
 };
 
 type MessagingLocalSyncStateSummary = Pick<
@@ -128,12 +149,7 @@ type RunManualMessagingLocalSyncResult = MessagingJobQueueResult & {
 
 type MessagingCronScheduleSummary = {
   scheduledEmails?: MessagingJobQueueResult;
-  autoReplies?: {
-    requested: number;
-    enqueued: number;
-    deduped: number;
-  };
-  autoForwards?: {
+  inboxAutomations?: {
     requested: number;
     enqueued: number;
     deduped: number;
@@ -151,8 +167,8 @@ type MessagingJobsRuntime = {
   enqueueJob: typeof enqueueJob;
   processJobQueue: typeof processJobQueue;
   runScheduledEmailDispatchCycle: typeof runScheduledEmailDispatchCycle;
-  runAutomatedReplySweepForUser: typeof runAutomatedReplySweepForUser;
-  runAutoForwardSweepForUser: typeof runAutoForwardSweepForUser;
+  runInboxAutomationSweepForUser: typeof runInboxAutomationSweepForUser;
+  processInboxMessageAutomation: typeof processInboxMessageAutomation;
   forwardInboxMessageForUser: typeof forwardInboxMessageForUser;
   isMessagingLocalSyncServerEnabled: typeof isMessagingLocalSyncServerEnabled;
   getMessagingLocalSyncPreference: typeof getMessagingLocalSyncPreference;
@@ -160,8 +176,7 @@ type MessagingJobsRuntime = {
   syncMessagingMailboxToLocal: typeof syncMessagingMailboxToLocal;
   syncMessagingMailboxesToLocal: typeof syncMessagingMailboxesToLocal;
   purgeMessagingLocalSyncData: typeof purgeMessagingLocalSyncData;
-  findAutoReplyCandidates: () => Promise<MessagingJobAutoReplyCandidate[]>;
-  findAutoForwardCandidates: () => Promise<string[]>;
+  findInboxAutomationCandidates: () => Promise<MessagingInboxAutomationCandidate[]>;
   findEnabledLocalSyncUsers: () => Promise<string[]>;
   findLocalSyncStatesForUsers: (
     userIds: string[],
@@ -176,8 +191,8 @@ const defaultMessagingJobsRuntime: MessagingJobsRuntime = {
   enqueueJob,
   processJobQueue,
   runScheduledEmailDispatchCycle,
-  runAutomatedReplySweepForUser,
-  runAutoForwardSweepForUser,
+  runInboxAutomationSweepForUser,
+  processInboxMessageAutomation,
   forwardInboxMessageForUser,
   isMessagingLocalSyncServerEnabled,
   getMessagingLocalSyncPreference,
@@ -185,52 +200,59 @@ const defaultMessagingJobsRuntime: MessagingJobsRuntime = {
   syncMessagingMailboxToLocal,
   syncMessagingMailboxesToLocal,
   purgeMessagingLocalSyncData,
-  async findAutoReplyCandidates() {
-    return prisma.messagingSettings.findMany({
-      where: {
-        OR: [
-          { autoReplyEnabled: true },
-          {
-            vacationModeEnabled: true,
-            vacationStartDate: { not: null },
-            vacationEndDate: { not: null },
-          },
-        ],
-        imapHost: { not: null },
-        smtpHost: { not: null },
-      },
-      select: {
-        userId: true,
-        autoReplyEnabled: true,
-        vacationModeEnabled: true,
-        vacationStartDate: true,
-        vacationEndDate: true,
-      },
-    });
-  },
-  async findAutoForwardCandidates() {
-    const rows = await prisma.$queryRaw<Array<{ userId: string }>>(
+  async findInboxAutomationCandidates() {
+    const rows = await prisma.$queryRaw<MessagingInboxAutomationCandidate[]>(
       Prisma.sql`
-        SELECT "userId"
-        FROM public."MessagingSettings"
+        SELECT
+          s."userId",
+          s."autoReplyEnabled",
+          s."vacationModeEnabled",
+          s."vacationStartDate",
+          s."vacationEndDate",
+          (
+            s."autoForwardEnabled" = true
+            AND CASE
+              WHEN jsonb_typeof(s."autoForwardRecipients") = 'array'
+                THEN jsonb_array_length(s."autoForwardRecipients")
+              ELSE 0
+            END > 0
+          ) AS "autoForwardActive",
+          EXISTS (
+            SELECT 1
+            FROM public."MessagingAutomationRule" r
+            WHERE r."userId" = s."userId" AND r."enabled" = true
+          ) AS "hasRules"
+        FROM public."MessagingSettings" s
         WHERE
-          "autoForwardEnabled" = true
-          AND CASE
-            WHEN jsonb_typeof("autoForwardRecipients") = 'array'
-              THEN jsonb_array_length("autoForwardRecipients")
-            ELSE 0
-          END > 0
-          AND "imapHost" IS NOT NULL
-          AND "imapPort" IS NOT NULL
-          AND "imapUser" IS NOT NULL
-          AND "imapPassword" IS NOT NULL
-          AND "smtpHost" IS NOT NULL
-          AND "smtpPort" IS NOT NULL
-          AND "smtpUser" IS NOT NULL
-          AND "smtpPassword" IS NOT NULL
+          s."imapHost" IS NOT NULL
+          AND s."imapPort" IS NOT NULL
+          AND s."imapUser" IS NOT NULL
+          AND s."imapPassword" IS NOT NULL
+          AND s."smtpHost" IS NOT NULL
+          AND s."smtpPort" IS NOT NULL
+          AND s."smtpUser" IS NOT NULL
+          AND s."smtpPassword" IS NOT NULL
+          AND (
+            s."autoReplyEnabled" = true
+            OR (s."vacationModeEnabled" = true AND s."vacationEndDate" IS NOT NULL)
+            OR s."autoForwardEnabled" = true
+            OR EXISTS (
+              SELECT 1
+              FROM public."MessagingAutomationRule" r
+              WHERE r."userId" = s."userId" AND r."enabled" = true
+            )
+          )
       `,
     );
-    return rows.map((row) => row.userId);
+    return rows.map((row) => ({
+      ...row,
+      autoReplyEnabled: Boolean(row.autoReplyEnabled),
+      vacationModeEnabled: Boolean(row.vacationModeEnabled),
+      vacationStartDate: normalizeDate(row.vacationStartDate),
+      vacationEndDate: normalizeDate(row.vacationEndDate),
+      autoForwardActive: Boolean(row.autoForwardActive),
+      hasRules: Boolean(row.hasRules),
+    }));
   },
   async findEnabledLocalSyncUsers() {
     const settings = await prisma.messagingSettings.findMany({
@@ -318,17 +340,27 @@ function createMessagingJobHandlers(
     [DISPATCH_JOB_TYPE]: async () => {
       await runtime.runScheduledEmailDispatchCycle();
     },
+    [INBOX_AUTOMATION_SWEEP_JOB_TYPE]: async ({ job, payload }) => {
+      const parsed = parseAutoReplyPayload(job.type, payload);
+      await runtime.runInboxAutomationSweepForUser(parsed.userId, {
+        bootstrapMode: parsed.bootstrapMode,
+      });
+    },
     [AUTO_REPLY_JOB_TYPE]: async ({ job, payload }) => {
       const parsed = parseAutoReplyPayload(job.type, payload);
-      await runtime.runAutomatedReplySweepForUser(parsed.userId, {
+      await runtime.runInboxAutomationSweepForUser(parsed.userId, {
         bootstrapMode: parsed.bootstrapMode,
       });
     },
     [AUTO_FORWARD_SWEEP_JOB_TYPE]: async ({ job, payload }) => {
       const parsed = parseAutoReplyPayload(job.type, payload);
-      await runtime.runAutoForwardSweepForUser(parsed.userId, {
+      await runtime.runInboxAutomationSweepForUser(parsed.userId, {
         bootstrapMode: parsed.bootstrapMode,
       });
+    },
+    [INBOX_AUTOMATION_MESSAGE_JOB_TYPE]: async ({ job, payload }) => {
+      const parsed = parseInboxMessageJobPayload(job.type, payload);
+      await runtime.processInboxMessageAutomation(parsed);
     },
     [AUTO_FORWARD_INBOX_MESSAGE_JOB_TYPE]: async ({ job, payload }) => {
       const parsed = parseAutoForwardMessagePayload(job.type, payload);
@@ -641,8 +673,10 @@ async function scheduleMessagingJobsWithRuntime(
 
   if (shouldHandleEmailAutomation(scope)) {
     scheduled.scheduledEmails = await enqueueDispatchJob(now, runtime);
-    scheduled.autoReplies = await enqueueAutoReplyJobs(now, runtime);
-    scheduled.autoForwards = await enqueueAutoForwardSweepJobs(now, runtime);
+    scheduled.inboxAutomations = await enqueueInboxAutomationSweepJobs(
+      now,
+      runtime,
+    );
   }
 
   if (shouldHandleLocalSync(scope)) {
@@ -671,29 +705,35 @@ async function enqueueDispatchJob(
   };
 }
 
-async function enqueueAutoReplyJobs(
+async function enqueueInboxAutomationSweepJobs(
   now: Date,
   runtime: MessagingJobsRuntime,
 ) {
-  const slotKey = computeSlotKey(now, AUTO_REPLY_INTERVAL_MS);
-  const candidates = await runtime.findAutoReplyCandidates();
+  const slotKey = computeSlotKey(now, INBOX_AUTOMATION_INTERVAL_MS);
+  let candidates: MessagingInboxAutomationCandidate[] = [];
+  try {
+    candidates = await runtime.findInboxAutomationCandidates();
+  } catch (error) {
+    // Keep the scheduled e-mails of this tick going.
+    console.warn("[messaging-automation] candidate lookup failed", error);
+  }
 
+  let requested = 0;
   let enqueued = 0;
   let deduped = 0;
 
   for (const candidate of candidates) {
-    if (!shouldScheduleAutoReply(candidate, now)) {
+    if (!shouldScheduleInboxAutomation(candidate, now)) {
       continue;
     }
-    const dedupeKey = `${candidate.userId}:${slotKey}`;
-    const payload = { userId: candidate.userId, bootstrapMode: "skip" } as const;
+    requested += 1;
     const result = await runtime.enqueueJob({
-      type: AUTO_REPLY_JOB_TYPE,
-      payload,
-      dedupeKey,
-      priority: 50,
+      type: INBOX_AUTOMATION_SWEEP_JOB_TYPE,
+      payload: { userId: candidate.userId, bootstrapMode: "skip" },
+      dedupeKey: `${candidate.userId}:${slotKey}`,
+      priority: INBOX_AUTOMATION_SWEEP_PRIORITY,
       runAt: now,
-      retryBackoffMs: AUTO_REPLY_RETRY_BACKOFF_MS,
+      retryBackoffMs: INBOX_AUTOMATION_RETRY_BACKOFF_MS,
     });
     if (result.deduped) {
       deduped += 1;
@@ -702,54 +742,43 @@ async function enqueueAutoReplyJobs(
     }
   }
 
-  return {
-    requested: candidates.length,
-    enqueued,
-    deduped,
-  };
+  return { requested, enqueued, deduped };
 }
 
-async function enqueueAutoForwardSweepJobs(
-  now: Date,
+// New mail seen while the app is open: sweep this inbox now and run the
+// resulting per-message jobs in the same call.
+export async function runInboxAutomationsNow(options: {
+  userId: string;
+  now?: Date;
+}) {
+  return runInboxAutomationsNowWithRuntime(options, defaultMessagingJobsRuntime);
+}
+
+async function runInboxAutomationsNowWithRuntime(
+  options: { userId: string; now?: Date },
   runtime: MessagingJobsRuntime,
 ) {
-  const slotKey = computeSlotKey(now, AUTO_FORWARD_INTERVAL_MS);
-  let candidates: string[] = [];
-  try {
-    candidates =
-      typeof runtime.findAutoForwardCandidates === "function"
-        ? await runtime.findAutoForwardCandidates()
-        : [];
-  } catch (error) {
-    console.warn("[messaging-auto-forward] candidate lookup failed", error);
+  const now = options.now ?? new Date();
+  const queued = await runtime.enqueueJob({
+    type: INBOX_AUTOMATION_SWEEP_JOB_TYPE,
+    payload: { userId: options.userId, bootstrapMode: "skip" },
+    dedupeKey: `${options.userId}:now:${computeSlotKey(
+      now,
+      INBOX_AUTOMATION_IMMEDIATE_WINDOW_MS,
+    )}`,
+    priority: INBOX_AUTOMATION_IMMEDIATE_PRIORITY,
+    runAt: now,
+    retryBackoffMs: INBOX_AUTOMATION_RETRY_BACKOFF_MS,
+  });
+  if (queued.deduped) {
+    return { jobId: queued.job.id, deduped: true, queue: null };
   }
-
-  let enqueued = 0;
-  let deduped = 0;
-
-  for (const userId of candidates) {
-    const dedupeKey = `${userId}:${slotKey}`;
-    const payload = { userId, bootstrapMode: "skip" } as const;
-    const result = await runtime.enqueueJob({
-      type: AUTO_FORWARD_SWEEP_JOB_TYPE,
-      payload,
-      dedupeKey,
-      priority: 55,
-      runAt: now,
-      retryBackoffMs: AUTO_FORWARD_RETRY_BACKOFF_MS,
-    });
-    if (result.deduped) {
-      deduped += 1;
-    } else {
-      enqueued += 1;
-    }
-  }
-
-  return {
-    requested: candidates.length,
-    enqueued,
-    deduped,
-  };
+  const queue = await runtime.processJobQueue({
+    handlers: createMessagingJobHandlers(runtime),
+    maxJobs: INBOX_AUTOMATION_IMMEDIATE_MAX_JOBS,
+    allowedTypes: INBOX_AUTOMATION_JOB_TYPES,
+  });
+  return { jobId: queued.job.id, deduped: false, queue };
 }
 
 async function enqueueLocalSyncJobs(
@@ -1074,6 +1103,14 @@ function parseAutoReplyPayload(
   return { userId, bootstrapMode };
 }
 
+function parseInboxMessageJobPayload(
+  jobType: string,
+  payload: unknown,
+): MessagingInboxAutomationJobPayload {
+  // Same identity as an auto-forward job: a message of the inbox.
+  return parseAutoForwardMessagePayload(jobType, payload);
+}
+
 function parseAutoForwardMessagePayload(
   jobType: string,
   payload: unknown,
@@ -1218,6 +1255,29 @@ function shouldScheduleAutoReply(
   return referenceDate >= start && referenceDate <= end;
 }
 
+// Sweep while anything would act on new mail, and also while a vacation is
+// scheduled but not started, so its cursor stays current until day one.
+function shouldScheduleInboxAutomation(
+  candidate: MessagingInboxAutomationCandidate,
+  referenceDate: Date,
+): boolean {
+  if (candidate.autoForwardActive || candidate.hasRules) {
+    return true;
+  }
+  if (shouldScheduleAutoReply(candidate, referenceDate)) {
+    return true;
+  }
+  if (!candidate.vacationModeEnabled || !candidate.vacationEndDate) {
+    return false;
+  }
+  const end = normalizeDate(candidate.vacationEndDate);
+  if (!end) {
+    return false;
+  }
+  end.setUTCHours(23, 59, 59, 999);
+  return referenceDate <= end;
+}
+
 function shouldScheduleLocalSyncBootstrap(
   states: Array<{
     mailbox: MessagingLocalSyncMailbox;
@@ -1314,6 +1374,8 @@ export const __testables = {
   shouldProcessCronLocalSyncIncrementally,
   selectCronLocalSyncMailbox,
   shouldScheduleAutoReply,
+  shouldScheduleInboxAutomation,
+  runInboxAutomationsNowWithRuntime,
   shouldScheduleLocalSyncBootstrap,
   selectLocalSyncPurgeCandidates,
   computeSlotKey,
@@ -1322,5 +1384,6 @@ export const __testables = {
   shouldHandleLocalSync,
   LOCAL_SYNC_JOB_TYPES,
   EMAIL_CRON_JOB_TYPES,
+  INBOX_AUTOMATION_JOB_TYPES,
   AUTO_FORWARD_SWEEP_JOB_TYPE,
 };

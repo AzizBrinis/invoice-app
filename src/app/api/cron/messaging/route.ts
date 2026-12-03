@@ -20,7 +20,10 @@ export async function GET(request: Request) {
     return new NextResponse("Invalid cron scope", { status: 400 });
   }
 
-  if (scope === "local-sync") {
+  // `defer=1`: answer at once and do the work after the response. Used by the
+  // once-a-minute database scheduler (pg_cron + pg_net), whose HTTP calls
+  // should not wait for IMAP/SMTP.
+  if (scope === "local-sync" || shouldDefer(request)) {
     const scheduled = await scheduleMessagingCronTick(new Date(), scope);
     after(async () => {
       try {
@@ -30,7 +33,7 @@ export async function GET(request: Request) {
           queue,
         });
       } catch (error) {
-        console.error("[cron] Messagerie local-sync deferred processing failed", {
+        console.error("[cron] Messagerie deferred processing failed", {
           scope,
           error,
         });
@@ -50,7 +53,7 @@ export async function GET(request: Request) {
         deferred: true,
       },
     };
-    console.info("[cron] Messagerie local-sync scheduled", accepted);
+    console.info("[cron] Messagerie scheduled (deferred)", accepted);
     return NextResponse.json(accepted, { status: 202 });
   }
 
@@ -109,6 +112,13 @@ function extractToken(request: Request): string | null {
   const url = new URL(request.url);
   const queryToken = url.searchParams.get("token");
   return queryToken ? queryToken.trim() : null;
+}
+
+function shouldDefer(request: Request): boolean {
+  const value =
+    request.headers.get("x-cron-defer")?.trim() ??
+    new URL(request.url).searchParams.get("defer")?.trim();
+  return value === "1" || value === "true";
 }
 
 function resolveScope(request: Request): MessagingCronScope | null {

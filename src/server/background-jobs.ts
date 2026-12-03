@@ -297,6 +297,7 @@ function isSupersededWhenStale(type: string) {
     type === "messaging.dispatchScheduledEmails" ||
     type === "messaging.syncInboxAutoReplies" ||
     type === "messaging.syncInboxAutoForwards" ||
+    type === "messaging.syncInboxAutomations" ||
     type.startsWith("messaging.localSync")
   );
 }
