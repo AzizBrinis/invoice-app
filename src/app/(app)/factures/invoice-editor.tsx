@@ -157,7 +157,11 @@ export function InvoiceEditor({
       : "",
   );
   // Final price (TTC) typed by the user: the global discount is derived from it.
-  const [globalTargetTotal, setGlobalTargetTotal] = useState("");
+  const [globalTargetTotal, setGlobalTargetTotal] = useState(
+    invoiceTaxConfig?.targetTotalTTCCents != null
+      ? String(fromCents(invoiceTaxConfig.targetTotalTTCCents, initialCurrency))
+      : "",
+  );
   const [lateFeeRate, setLateFeeRate] = useState<number | string>(
     defaultInvoice?.lateFeeRate ?? "",
   );
@@ -304,8 +308,13 @@ export function InvoiceEditor({
       ),
     );
 
-    const totalsFor = (discountRate?: number, discountAmountCents?: number) =>
+    const totalsFor = (
+      discountRate?: number,
+      discountAmountCents?: number,
+      targetTotalTTCCents?: number,
+    ) =>
       calculateDocumentTotals(lineResults, discountRate, discountAmountCents, {
+        targetTotalTTCCents,
         taxConfiguration,
         applyFodec,
         applyTimbre,
@@ -318,14 +327,16 @@ export function InvoiceEditor({
         timbreAmountCents: applyTimbre ? toCents(timbreAmount, currency) : 0,
       });
 
-    const targetResult = resolveTargetTotalDiscount(
+    const target = resolveTargetTotalDiscount(
       globalTargetTotal,
       currency,
       lineResults.reduce((sum, line) => sum + line.totalHTCents, 0),
-      (discountCents) => totalsFor(undefined, discountCents).totalTTCCents,
+      (discountCents, targetTotalTTCCents) =>
+        totalsFor(undefined, discountCents, targetTotalTTCCents),
     );
-    const totalsResult = targetResult
-      ? totalsFor(undefined, targetResult.discountCents)
+    const targetResult = target?.result ?? null;
+    const totalsResult = target
+      ? target.totals
       : totalsFor(rateValue, rateValue != null ? undefined : manualAmountCents);
 
     return {
@@ -461,6 +472,7 @@ export function InvoiceEditor({
       taxes: {
         applyFodec,
         applyTimbre,
+        targetTotalTTCCents: totals.targetResult?.targetTotalCents ?? null,
         documentFodecRate:
           taxConfiguration.fodec.application === "document"
             ? documentFodecRate === ""

@@ -56,6 +56,7 @@ export const quoteInputSchema = z.object({
       applyTimbre: z.boolean().optional(),
       documentFodecRate: z.number().min(0).max(100).nullable().optional(),
       timbreAmountCents: z.number().int().nonnegative().nullable().optional(),
+      targetTotalTTCCents: z.number().int().nonnegative().nullable().optional(),
     })
     .optional(),
 }).superRefine(validateDocumentPrecision);
@@ -538,11 +539,17 @@ function computeTotalsFromLines(
       applyTimbre,
       documentFodecRate,
       timbreAmountCents,
+      targetTotalTTCCents: taxes?.targetTotalTTCCents ?? null,
     },
   );
 
+  const targetTotalTTCCents = taxes?.targetTotalTTCCents;
   const taxConfigurationSnapshot: TaxConfiguration = {
     ...taxConfig,
+    targetTotalTTCCents:
+      targetTotalTTCCents != null && totals.globalDiscountAppliedCents > 0
+        ? targetTotalTTCCents
+        : undefined,
     linePricing: documentLinePricingSnapshot(lines),
     fodec: {
       ...taxConfig.fodec,

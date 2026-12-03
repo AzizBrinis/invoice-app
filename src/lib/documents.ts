@@ -71,6 +71,10 @@ export type DocumentTaxOptions = {
   applyTimbre?: boolean;
   documentFodecRate?: number | null;
   timbreAmountCents?: number | null;
+  // Final price (TTC) the user asked for with a global discount. A discount in
+  // whole millimes cannot reach every total once VAT is rounded, so the VAT is
+  // nudged by at most one millime per line to land on it exactly.
+  targetTotalTTCCents?: number | null;
 };
 
 export function calculateLineTotals(
@@ -254,21 +258,53 @@ export function calculateDocumentTotals(
 
   let totalTVACents = 0;
 
+  const vatBases = lines.map((line, index) =>
+    lineNetHT[index] +
+    (applyFodec && taxConfig.fodec.calculationOrder === "BEFORE_TVA"
+      ? lineFodecAmounts[index]
+      : 0));
+  const vatAmounts = lines.map((line, index) =>
+    line.baseTTCCents != null && line.baseHTCents != null
+      ? calculateInclusiveVat(line.baseTTCCents, line.baseHTCents, lineNetHT[index],
+        vatBases[index] - lineNetHT[index], line.vatRate, taxConfig.rounding.line)
+      : roundAmount(vatBases[index] * (line.vatRate / 100), taxConfig.rounding.line));
+
+  const applyTimbre =
+    taxConfig.timbre.enabled &&
+    (taxOptions?.applyTimbre ?? taxConfig.timbre.autoApply);
+
+  const timbreAmountCents = applyTimbre
+    ? Math.max(
+        0,
+        Math.round(
+          taxOptions?.timbreAmountCents ?? taxConfig.timbre.amountCents,
+        ),
+      )
+    : 0;
+
+  const targetTotal = taxOptions?.targetTotalTTCCents;
+  if (targetTotal != null && Number.isFinite(targetTotal) && globalDiscountAppliedCents > 0) {
+    const reachedTotal = subtotalAfterGlobal + fodecAmountCents + timbreAmountCents +
+      vatAmounts.reduce((sum, amount) => sum + amount, 0);
+    const gap = Math.round(targetTotal) - reachedTotal;
+    const step = Math.sign(gap);
+    // Largest taxed lines first; each takes at most one millime, VAT never negative.
+    const adjustable = lines
+      .map((line, index) => index)
+      .filter((index) => lines[index].vatRate > 0 && lineNetHT[index] > 0 &&
+        vatAmounts[index] + step >= 0)
+      .sort((a, b) => vatBases[b] - vatBases[a]);
+    if (gap !== 0 && Math.abs(gap) <= adjustable.length) {
+      adjustable.slice(0, Math.abs(gap)).forEach((index) => {
+        vatAmounts[index] += step;
+      });
+    }
+  }
+
   lines.forEach((line, index) => {
     const vatRate = line.vatRate;
-    const baseForVat =
-      lineNetHT[index] +
-      (applyFodec && taxConfig.fodec.calculationOrder === "BEFORE_TVA"
-        ? lineFodecAmounts[index]
-        : 0);
-
-    const vatAmount = line.baseTTCCents != null && line.baseHTCents != null
-      ? calculateInclusiveVat(line.baseTTCCents, line.baseHTCents, lineNetHT[index],
-        baseForVat - lineNetHT[index], vatRate, taxConfig.rounding.line)
-      : roundAmount(
-      baseForVat * (vatRate / 100),
-      taxConfig.rounding.line,
-    );
+    const baseForVat = vatBases[index];
+    const vatAmount = vatAmounts[index];
 
     totalTVACents += vatAmount;
 
@@ -292,19 +328,6 @@ export function calculateDocumentTotals(
       baseHTCents: data.baseHTCents,
       totalTVACents: data.totalTVACents,
     }));
-
-  const applyTimbre =
-    taxConfig.timbre.enabled &&
-    (taxOptions?.applyTimbre ?? taxConfig.timbre.autoApply);
-
-  const timbreAmountCents = applyTimbre
-    ? Math.max(
-        0,
-        Math.round(
-          taxOptions?.timbreAmountCents ?? taxConfig.timbre.amountCents,
-        ),
-      )
-    : 0;
 
   const totalTTCCents =
     subtotalAfterGlobal + fodecAmountCents + totalTVACents + timbreAmountCents;

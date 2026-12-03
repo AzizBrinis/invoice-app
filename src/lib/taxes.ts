@@ -14,6 +14,8 @@ export type TaxConfiguration = {
   // Document-only pricing snapshot, keyed by the persisted line position.
   // Kept in the existing JSON column so historical HT-only documents still work.
   linePricing?: { position: number; unitPriceTTCCents: number }[];
+  // Document-only: final price (TTC) the global discount was derived from.
+  targetTotalTTCCents?: number;
   tva: {
     rates: TaxRateDefinition[];
     applyMode: "line" | "document";
@@ -149,6 +151,8 @@ export function normalizeTaxConfiguration(input?: unknown): TaxConfiguration {
         Number.isFinite(line.unitPriceTTCCents) && line.unitPriceTTCCents >= 0 &&
         line.unitPriceTTCCents <= 2_147_483_647),
     } : {}),
+    ...(Number.isInteger(config.targetTotalTTCCents) && (config.targetTotalTTCCents as number) >= 0
+      ? { targetTotalTTCCents: config.targetTotalTTCCents as number } : {}),
     tva: {
       rates: normalizeRates((tva as Record<string, unknown>).rates),
       applyMode:

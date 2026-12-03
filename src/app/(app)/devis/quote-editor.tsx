@@ -161,7 +161,11 @@ export function QuoteEditor({
         : "",
     );
   // Final price (TTC) typed by the user: the global discount is derived from it.
-  const [globalTargetTotal, setGlobalTargetTotal] = useState("");
+  const [globalTargetTotal, setGlobalTargetTotal] = useState(
+    quoteTaxConfig?.targetTotalTTCCents != null
+      ? String(fromCents(quoteTaxConfig.targetTotalTTCCents, initialCurrency))
+      : "",
+  );
   const [notes, setNotes] = useState(defaultQuote?.notes ?? "");
   const [terms, setTerms] = useState(defaultQuote?.terms ?? "");
   const defaultLineFodecRate =
@@ -242,8 +246,13 @@ export function QuoteEditor({
       ),
     );
 
-    const totalsFor = (discountRate?: number, discountAmountCents?: number) =>
+    const totalsFor = (
+      discountRate?: number,
+      discountAmountCents?: number,
+      targetTotalTTCCents?: number,
+    ) =>
       calculateDocumentTotals(computedLines, discountRate, discountAmountCents, {
+        targetTotalTTCCents,
         taxConfiguration,
         applyFodec,
         applyTimbre,
@@ -256,14 +265,16 @@ export function QuoteEditor({
         timbreAmountCents: applyTimbre ? toCents(timbreAmount, currency) : 0,
       });
 
-    const targetResult = resolveTargetTotalDiscount(
+    const target = resolveTargetTotalDiscount(
       globalTargetTotal,
       currency,
       computedLines.reduce((sum, line) => sum + line.totalHTCents, 0),
-      (discountCents) => totalsFor(undefined, discountCents).totalTTCCents,
+      (discountCents, targetTotalTTCCents) =>
+        totalsFor(undefined, discountCents, targetTotalTTCCents),
     );
-    const totalsResult = targetResult
-      ? totalsFor(undefined, targetResult.discountCents)
+    const targetResult = target?.result ?? null;
+    const totalsResult = target
+      ? target.totals
       : totalsFor(
           Number.isFinite(documentDecimalNumber(globalDiscountRate)) ? documentDecimalNumber(globalDiscountRate) : undefined,
           globalDiscountAmountManual !== ""
@@ -399,6 +410,7 @@ export function QuoteEditor({
       taxes: {
         applyFodec,
         applyTimbre,
+        targetTotalTTCCents: totals.targetResult?.targetTotalCents ?? null,
         documentFodecRate:
           taxConfiguration.fodec.application === "document"
             ? documentFodecRate === ""

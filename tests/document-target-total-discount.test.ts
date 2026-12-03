@@ -56,4 +56,29 @@ describe("findGlobalDiscountForTargetTotal", () => {
     const result = findGlobalDiscountForTargetTotal(500, subtotal, totalFor);
     expect(result).toMatchObject({ discountCents: subtotal, achievedTotalCents: 1_000, status: "below_minimum_total" });
   });
+
+  it("lets VAT absorb the last millime so an unreachable total is hit exactly", () => {
+    // 100 HT at 19 %: no whole-millime discount gives 100.001 TTC (x + round(0.19x) skips it).
+    const lines = () => [calculateLineTotals({ quantity: 1, unitPriceHTCents: 100_000, vatRate: 19 })];
+    const totalFor = (discountCents: number) =>
+      calculateDocumentTotals(lines(), undefined, discountCents).totalTTCCents;
+    const solved = findGlobalDiscountForTargetTotal(100_001, 100_000, totalFor);
+    expect(solved.status).toBe("approximate");
+
+    const adjusted = calculateDocumentTotals(lines(), undefined, solved.discountCents, {
+      targetTotalTTCCents: 100_001,
+    });
+    expect(adjusted.totalTTCCents).toBe(100_001);
+    const netHT = 100_000 - solved.discountCents;
+    expect(Math.abs(adjusted.totalTVACents - netHT * 0.19)).toBeLessThan(1);
+  });
+
+  it("never moves VAT by more than one millime per line", () => {
+    const lines = [calculateLineTotals({ quantity: 1, unitPriceHTCents: 100_000, vatRate: 19 })];
+    const plain = calculateDocumentTotals(lines, undefined, 10_000);
+    const far = calculateDocumentTotals(lines, undefined, 10_000, { targetTotalTTCCents: plain.totalTTCCents - 5 });
+    expect(far.totalTTCCents).toBe(plain.totalTTCCents);
+    const noDiscount = calculateDocumentTotals(lines, undefined, undefined, { targetTotalTTCCents: 119_001 });
+    expect(noDiscount.totalTTCCents).toBe(119_000);
+  });
 });

@@ -4,13 +4,22 @@ import { DocumentDecimalInput } from "@/components/document-decimal-input";
 import { parseDocumentAmount } from "@/lib/document-precision";
 import {
   findGlobalDiscountForTargetTotal,
+  type DocumentTotals,
   type TargetTotalDiscountResult,
 } from "@/lib/documents";
 import { formatCurrency } from "@/lib/formatters";
 import { fromCents } from "@/lib/money";
 
+export type TargetTotalResolution = TargetTotalDiscountResult & {
+  targetTotalCents: number;
+  // The discount alone missed the total by a rounding step; VAT absorbed it.
+  vatAdjusted: boolean;
+};
+
 /**
- * Global discount to apply when the user typed the final price (TTC) they want.
+ * Global discount and totals when the user typed the final price (TTC) they
+ * want. `totalsFor` computes the document totals for a discount, optionally
+ * passing the target so the VAT rounding can absorb the last millime.
  * Returns null when no usable target was typed, so the editor falls back to
  * the % / amount fields.
  */
@@ -18,19 +27,35 @@ export function resolveTargetTotalDiscount(
   targetTotal: string,
   currency: string,
   subtotalHTCents: number,
-  totalTTCForDiscount: (discountCents: number) => number,
-): TargetTotalDiscountResult | null {
+  totalsFor: (discountCents: number, targetTotalTTCCents?: number) => DocumentTotals,
+): { result: TargetTotalResolution; totals: DocumentTotals } | null {
   if (targetTotal.trim() === "") return null;
-  const targetCents = parseDocumentAmount(targetTotal, currency);
-  if (!Number.isFinite(targetCents)) return null;
-  return findGlobalDiscountForTargetTotal(targetCents, subtotalHTCents, totalTTCForDiscount);
+  const targetTotalCents = parseDocumentAmount(targetTotal, currency);
+  if (!Number.isFinite(targetTotalCents)) return null;
+  const solved = findGlobalDiscountForTargetTotal(
+    targetTotalCents,
+    subtotalHTCents,
+    (discountCents) => totalsFor(discountCents).totalTTCCents,
+  );
+  const totals = totalsFor(solved.discountCents, targetTotalCents);
+  const reached = totals.totalTTCCents === targetTotalCents;
+  return {
+    totals,
+    result: {
+      ...solved,
+      status: reached ? "exact" : solved.status,
+      achievedTotalCents: totals.totalTTCCents,
+      targetTotalCents,
+      vatAdjusted: reached && solved.status !== "exact",
+    },
+  };
 }
 
 type DocumentTargetTotalInputProps = {
   currency: string;
   value: string;
   onChange: (value: string) => void;
-  result: TargetTotalDiscountResult | null;
+  result: TargetTotalResolution | null;
 };
 
 export function DocumentTargetTotalInput({
@@ -62,7 +87,11 @@ export function DocumentTargetTotalInput({
         };
         break;
       case "exact":
-        hint = { text: `Remise calculée : ${format(result.discountCents)} HT.`, warning: false };
+        hint = {
+          text: `Remise calculée : ${format(result.discountCents)} HT.` +
+            (result.vatAdjusted ? " TVA arrondie au millime près pour atteindre le total exact." : ""),
+          warning: false,
+        };
         break;
     }
   }

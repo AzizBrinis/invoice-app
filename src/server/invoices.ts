@@ -62,6 +62,7 @@ export const invoiceInputSchema = z.object({
       applyTimbre: z.boolean().optional(),
       documentFodecRate: z.number().min(0).max(100).nullable().optional(),
       timbreAmountCents: z.number().int().nonnegative().nullable().optional(),
+      targetTotalTTCCents: z.number().int().nonnegative().nullable().optional(),
     })
     .optional(),
 }).superRefine(validateDocumentPrecision);
@@ -575,11 +576,17 @@ function computeInvoiceTotals(
       applyTimbre,
       documentFodecRate,
       timbreAmountCents,
+      targetTotalTTCCents: payload.taxes?.targetTotalTTCCents ?? null,
     },
   );
 
+  const targetTotalTTCCents = payload.taxes?.targetTotalTTCCents;
   const taxConfigurationSnapshot: TaxConfiguration = {
     ...taxConfig,
+    targetTotalTTCCents:
+      targetTotalTTCCents != null && totals.globalDiscountAppliedCents > 0
+        ? targetTotalTTCCents
+        : undefined,
     linePricing: documentLinePricingSnapshot(payload.lines),
     fodec: {
       ...taxConfig.fodec,

@@ -65,6 +65,13 @@ describe("final price (TTC) → global discount", () => {
       expect(input("globalTargetTotal").value).toBe("");
       expect(await serializedPayload()).toMatchObject({ globalDiscountRate: 5, globalDiscountAmountCents: null });
 
+      // 100.001 cannot be reached by the discount alone: VAT takes the last millime.
+      await change(prices[0], "100.000");
+      await change(input("globalTargetTotal"), "100.001");
+      expect(container.textContent).toContain("TVA arrondie au millime près");
+      expect(container.textContent).not.toContain("Total exact impossible");
+      expect((await serializedPayload()).taxes).toMatchObject({ targetTotalTTCCents: 100001 });
+
       await change(input("globalTargetTotal"), "999");
       expect(container.textContent).toContain("dépasse le total sans remise");
       expect((await serializedPayload()).globalDiscountAmountCents).toBeNull();
