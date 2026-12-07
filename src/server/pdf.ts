@@ -17,6 +17,7 @@ import {
   formatDecimal,
 } from "@/lib/formatters";
 import { fromCents } from "@/lib/money";
+import { amountInWordsFromCents } from "@/lib/amount-in-words";
 import { getDefaultCurrencyCode } from "@/lib/currency";
 import type {
   Invoice,
@@ -748,6 +749,11 @@ export function buildDocumentHtml(
     </table>
   `;
 
+  const totalInWords = amountInWordsFromCents(document.totalTTCCents ?? 0, currency);
+  const amountInWordsHtml = totalInWords
+    ? `<div class="pt-6 text-sm text-neutral-700 pbi-a"><p>${isInvoiceDoc ? "Arrêtée la présente facture" : "Arrêté le présent devis"} à la somme de : <span class="font-bold" style="color:#000">${escapeHtml(totalInWords.charAt(0).toUpperCase() + totalInWords.slice(1))}</span>.</p></div>`
+    : "";
+
   const totalsLayoutHtml = `
     <div class="totals-stamp-wrapper" style="position:relative;">
       <table class="w-full border-collapse border-spacing-0 pbi-a">
@@ -764,6 +770,7 @@ export function buildDocumentHtml(
           </tr>
         </tbody>
       </table>
+      ${amountInWordsHtml}
       ${stampSignatureHtml}
     </div>
   `;
